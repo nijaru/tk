@@ -19,11 +19,18 @@ entry is the current state of play.
 
 ## Install
 
+This README describes the Rust rewrite and format-3 task stores. Install it
+from current source:
+
 ```bash
-brew install nijaru/tap/tk          # Homebrew
-cargo install --git https://github.com/nijaru/tk
-npm install -g @nijaru/tk
+cargo install --locked --git https://github.com/nijaru/tk
 ```
+
+The Homebrew formula and `@nijaru/tk` npm package currently distribute the older
+Go implementation, version `0.1.7`. They are not interchangeable with this
+rewrite; use the [v0.1.7 documentation](https://github.com/nijaru/tk/blob/v0.1.7/README.md)
+for those packages. Do not use an older binary against a format-3 store: it can
+write incompatible files alongside the current tasks.
 
 ## Quick start
 
