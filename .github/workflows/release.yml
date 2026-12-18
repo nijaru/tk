@@ -4,83 +4,53 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release (e.g., 0.2.0)"
+        description: "Confirm the version already committed in Cargo.toml"
         required: true
         type: string
       dry_run:
-        description: "Dry run (build and verify, no publish)"
-        required: false
+        description: "Build and verify all packages without publishing"
         type: boolean
-        default: false
+        default: true
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
+concurrency: release
 permissions:
-  contents: write
-  id-token: write # required for npm provenance
+  contents: read
+env:
+  VERSION: ${{ inputs.version }}
 
 jobs:
-  # --- Pre-flight: all checks before any side effects ---
   preflight:
     runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Validate version format
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify release commit and crate
         run: |
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Error: version must be X.Y.Z (got: $VERSION)"
-            exit 1
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[0].version')" = "$VERSION"
+          if git rev-parse --verify --quiet "refs/tags/v$VERSION"; then
+            echo "Tag already exists"; exit 1
           fi
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets -- --test-threads=3
+          cargo package --locked
 
-      - name: Check tag does not already exist
-        run: |
-          if git ls-remote --tags origin "refs/tags/v$VERSION" | grep -q .; then
-            echo "Error: tag v$VERSION already exists"
-            exit 1
-          fi
-
-      - name: Check version not already on GitHub releases
-        run: |
-          if gh release view "v$VERSION" --repo nijaru/tk &>/dev/null; then
-            echo "Error: release v$VERSION already exists on GitHub"
-            exit 1
-          fi
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Check npm versions not already published
-        run: |
-          # Check main wrapper
-          if npm view "@nijaru/tk@$VERSION" version 2>/dev/null | grep -qF "$VERSION"; then
-            echo "Error: @nijaru/tk@$VERSION is already published on npm"
-            exit 1
-          fi
-          # Check all platform packages
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
-            if npm view "@nijaru/tk-${platform}@$VERSION" version 2>/dev/null | grep -qF "$VERSION"; then
-              echo "Error: @nijaru/tk-${platform}@$VERSION is already published on npm"
-              exit 1
-            fi
-          done
-
-  # --- Build release binaries on native runners ---
   build:
     needs: preflight
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tk_darwin_arm64.tar.gz
             bin: tk
-          - os: macos-14
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tk_darwin_amd64.tar.gz
             bin: tk
@@ -97,8 +67,6 @@ jobs:
             archive: tk_windows_amd64.zip
             bin: tk.exe
     runs-on: ${{ matrix.os }}
-    env:
-      VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -111,17 +79,11 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # The binary reports CARGO_PKG_VERSION, so stamp it before building.
-      - name: Stamp version
+      - name: Build and smoke-test the binary
         shell: bash
         run: |
-          sed -i.bak -E '0,/^version = "[0-9]+\.[0-9]+\.[0-9]+"$/s//version = "'"$VERSION"'"/' Cargo.toml \
-            && rm Cargo.toml.bak
-          grep -q "^version = \"$VERSION\"$" Cargo.toml
-
-      - name: Build
-        shell: bash
-        run: cargo build --release --target ${{ matrix.target }}
+          cargo build --locked --release --target ${{ matrix.target }}
+          test "$(target/${{ matrix.target }}/release/${{ matrix.bin }} --version | tr -d '\r')" = "tk $VERSION"
 
       - name: Package archive
         shell: bash
@@ -130,10 +92,10 @@ jobs:
           STAGE="dist/stage"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/"
-          cp LICENSE README.md "$STAGE/"
+          cp LICENSE README.md tools/migrate_to_v3.py "$STAGE/"
           mkdir -p dist/archives
           if [[ "${{ matrix.archive }}" == *.zip ]]; then
-            (cd "$STAGE" && (zip -q "../archives/${{ matrix.archive }}" * || powershell -Command "Compress-Archive -Path * -DestinationPath ../archives/${{ matrix.archive }}"))
+            (cd "$STAGE" && powershell -Command "Compress-Archive -Path * -DestinationPath ../archives/${{ matrix.archive }}")
           else
             tar -czf "dist/archives/${{ matrix.archive }}" -C "$STAGE" .
           fi
@@ -145,219 +107,69 @@ jobs:
           path: dist/archives/${{ matrix.archive }}
           if-no-files-found: error
 
-  # --- Publish: tag, GitHub release, tap, npm ---
   release:
-    needs: [preflight, build]
+    needs: build
     runs-on: ubuntu-latest
-    env:
-      VERSION: ${{ inputs.version }}
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Ensure latest npm
-        run: |
-          npm install -g npm@latest
-          node -v
-          npm -v
-
-      - name: Download archives
-        uses: actions/download-artifact@v4
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
         with:
           path: dist/archives
           merge-multiple: true
-
-      # --- Full CI suite (superset of ci.yml) ---
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --all-targets
-
-      # --- Version stamp + tag ---
-
-      - name: Stamp Cargo.toml version
-        if: ${{ !inputs.dry_run }}
+      - name: Prepare npm packages and test a local install
         run: |
-          set -euo pipefail
-          sed -i -E '0,/^version = "[0-9]+\.[0-9]+\.[0-9]+"$/s//version = "'"$VERSION"'"/' Cargo.toml
-          grep -q "^version = \"$VERSION\"$" Cargo.toml
-          cargo build # refresh Cargo.lock
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          # Between releases main carries the next version, so stamping it is
-          # often a no-op. Committing nothing fails the step (bash -e), which
-          # would abort the release before the tag; only commit when there is
-          # something to commit, and tag either way.
-          if git diff --cached --quiet; then
-            echo "Cargo.toml already declares $VERSION; tagging the current commit"
-          else
-            git commit -m "chore(release): v$VERSION"
-            git push origin HEAD:main
-          fi
-          git tag "v$VERSION"
-          git push origin "v$VERSION"
-
-      - name: Verify version flag
+          node tools/package-npm.mjs
+          npm install --prefix dist/smoke --offline --ignore-scripts dist/npm/main.tgz dist/npm/linux-x64.tgz
+          test "$(dist/smoke/node_modules/.bin/tk --version)" = "tk $VERSION"
+      - name: Prepare Homebrew formula
         run: |
-          sed -E -i.bak '0,/^version = "[0-9]+\.[0-9]+\.[0-9]+"$/s//version = "'"$VERSION"'"/' Cargo.toml
-          rm -f Cargo.toml.bak
-          cargo build --release
-          OUTPUT=$(./target/release/tk --version)
-          if ! echo "$OUTPUT" | grep -qF "$VERSION"; then
-            echo "Error: binary reports '$OUTPUT', expected $VERSION"
-            exit 1
-          fi
-
-      - name: Create GitHub release
-        if: ${{ !inputs.dry_run }}
-        run: |
-          gh release create "v$VERSION" dist/archives/* \
-            --title "v$VERSION" --generate-notes
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Update Homebrew tap
-        if: ${{ !inputs.dry_run }}
-        env:
-          TAP_UPDATE_TOKEN: ${{ secrets.TAP_UPDATE_TOKEN }}
-        run: |
-          set -euo pipefail
           sha() { sha256sum "dist/archives/$1" | cut -d' ' -f1; }
           SHA_DA=$(sha tk_darwin_arm64.tar.gz)
           SHA_DX=$(sha tk_darwin_amd64.tar.gz)
           SHA_LA=$(sha tk_linux_arm64.tar.gz)
           SHA_LX=$(sha tk_linux_amd64.tar.gz)
+          export SHA_DA SHA_DX SHA_LA SHA_LX
+          python3 -c 'import os, sys; print(os.path.expandvars(sys.stdin.read()), end="")' < tools/tk.rb.in > dist/tk.rb
+          ruby -c dist/tk.rb
+      - name: Check npm availability before creating a release
+        if: ${{ !inputs.dry_run }}
+        run: |
+          for name in $(jq -r '.name, (.optionalDependencies | keys[])' npm/main/package.json); do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/$name/$VERSION")
+            if [[ "$status" != 404 ]]; then
+              echo "Cannot publish $name@$VERSION (registry returned $status)"; exit 1
+            fi
+          done
+      - name: Create GitHub release from the tested commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/archives/* --target "$GITHUB_SHA" \
+            --title "v$VERSION" --generate-notes
+      - name: Update Homebrew tap
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAP_UPDATE_TOKEN: ${{ secrets.TAP_UPDATE_TOKEN }}
+        run: |
           git clone "https://x-access-token:${TAP_UPDATE_TOKEN}@github.com/nijaru/homebrew-tap.git" dist/tap
-          cat > dist/tap/Formula/tk.rb <<EOF
-          class Tk < Formula
-            desc "Minimal task tracker CLI"
-            homepage "https://github.com/nijaru/tk"
-            version "$VERSION"
-            license "MIT"
-
-            on_macos do
-              on_arm do
-                url "https://github.com/nijaru/tk/releases/download/v$VERSION/tk_darwin_arm64.tar.gz"
-                sha256 "$SHA_DA"
-              end
-              on_intel do
-                url "https://github.com/nijaru/tk/releases/download/v$VERSION/tk_darwin_amd64.tar.gz"
-                sha256 "$SHA_DX"
-              end
-            end
-
-            on_linux do
-              on_arm do
-                url "https://github.com/nijaru/tk/releases/download/v$VERSION/tk_linux_arm64.tar.gz"
-                sha256 "$SHA_LA"
-              end
-              on_intel do
-                url "https://github.com/nijaru/tk/releases/download/v$VERSION/tk_linux_amd64.tar.gz"
-                sha256 "$SHA_LX"
-              end
-            end
-
-            def install
-              bin.install "tk"
-            end
-
-            test do
-              system "#{bin}/tk", "--version"
-            end
-          end
-          EOF
+          cp dist/tk.rb dist/tap/Formula/tk.rb
           git -C dist/tap add Formula/tk.rb
           git -C dist/tap -c user.name="github-actions[bot]" \
             -c user.email="github-actions[bot]@users.noreply.github.com" \
             commit -m "tk v$VERSION"
           git -C dist/tap push origin HEAD:main
 
-      - name: Publish npm packages
+      - name: Publish the tested npm tarballs, wrapper last
         if: ${{ !inputs.dry_run }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_CONFIG_PROVENANCE: true
         run: |
-          set -euo pipefail
-
-          # Download binaries built by the matrix from the new GitHub release
-          mkdir -p dist/npm-dl
-          gh release download "v$VERSION" --dir dist/npm-dl --pattern "*.tar.gz" --pattern "*.zip"
-
-          # 1. Prepare all platform-specific packages
-          while IFS=$'\t' read -r NPM_PLATFORM ARCHIVE BINNAME; do
-            PKG_DIR="dist/npm-pkgs/${NPM_PLATFORM}"
-            mkdir -p "${PKG_DIR}/bin"
-
-            # Extract binary from archive
-            TMPDIR=$(mktemp -d)
-            if [[ "$ARCHIVE" == *.zip ]]; then
-              unzip -q "dist/npm-dl/${ARCHIVE}" -d "$TMPDIR"
-            else
-              tar -xzf "dist/npm-dl/${ARCHIVE}" -C "$TMPDIR"
-            fi
-            BIN_PATH=$(find "$TMPDIR" -name "$BINNAME" -type f | head -1)
-            cp "$BIN_PATH" "${PKG_DIR}/bin/${BINNAME}"
-            [[ "$BINNAME" != *.exe ]] && chmod +x "${PKG_DIR}/bin/${BINNAME}"
-            rm -rf "$TMPDIR"
-
-            # Generate package.json
-            OS="${NPM_PLATFORM%-*}"
-            CPU="${NPM_PLATFORM##*-}"
-            jq -n \
-              --arg name "@nijaru/tk-${NPM_PLATFORM}" \
-              --arg ver  "$VERSION" \
-              --arg desc "tk binary for ${NPM_PLATFORM}" \
-              --arg os   "$OS" \
-              --arg cpu  "$CPU" \
-              '{
-                name: $name, version: $ver, description: $desc,
-                os: [$os], cpu: [$cpu], license: "MIT",
-                repository: {type: "git", url: "https://github.com/nijaru/tk.git"}
-              }' > "${PKG_DIR}/package.json"
-          done <<-'PLATFORMS'
-          darwin-arm64	tk_darwin_arm64.tar.gz	tk
-          darwin-x64	tk_darwin_amd64.tar.gz	tk
-          linux-arm64	tk_linux_arm64.tar.gz	tk
-          linux-x64	tk_linux_amd64.tar.gz	tk
-          win32-x64	tk_windows_amd64.zip	tk.exe
-          PLATFORMS
-
-          # 2. Prepare main wrapper package @nijaru/tk
-          MAIN_DIR="dist/npm-main"
-          mkdir -p "${MAIN_DIR}/bin"
-          cp npm/main/bin/tk.js "${MAIN_DIR}/bin/"
-          chmod +x "${MAIN_DIR}/bin/tk.js"
-
-          # Substitute version into package.json template
-          jq --arg v "$VERSION" '
-            .version = $v |
-            .optionalDependencies |= with_entries(.value = $v)
-          ' npm/main/package.json > "${MAIN_DIR}/package.json"
-
-          # 3. Publish everything now that preparation is complete
-          # (This minimizes the time between first and last publish)
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
-            npm publish "./dist/npm-pkgs/${platform}" --access public
+          for pkg in dist/npm/*-*.tgz dist/npm/main.tgz; do
+            npm publish "$pkg" --provenance --access public
           done
-          npm publish "./${MAIN_DIR}" --access public

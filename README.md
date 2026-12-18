@@ -26,11 +26,15 @@ from current source:
 cargo install --locked --git https://github.com/nijaru/tk
 ```
 
-The Homebrew formula and `@nijaru/tk` npm package currently distribute the older
-Go implementation, version `0.1.7`. They are not interchangeable with this
-rewrite; use the [v0.1.7 documentation](https://github.com/nijaru/tk/blob/v0.1.7/README.md)
-for those packages. Do not use an older binary against a format-3 store: it can
-write incompatible files alongside the current tasks.
+The Cargo package is named `tk-cli`; the executable is `tk`. Once 0.2.0 is
+published, you can use `cargo install --locked tk-cli --version 0.2.0` or
+download the matching archive from [GitHub Releases](https://github.com/nijaru/tk/releases).
+
+**Check `tk --version` before opening a store.** Homebrew
+(`nijaru/tap/tk`) and npm (`@nijaru/tk`) versions through 0.1.7 are the
+[older Go implementation](https://github.com/nijaru/tk/blob/v0.1.7/README.md).
+They can write incompatible files alongside format-3 tasks. Use 0.2.0 or
+later for format 3, and migrate older stores before using the Rust binary.
 
 ## Quick start
 
@@ -71,6 +75,22 @@ fqne | open |                          | Write tests
 
 $ tk open 55ka                        # reopening forgets the completion time
 ```
+
+## Resuming work across sessions
+
+Use one task for the outcome you want to return to. Keep its ref in the
+handoff. If a side issue comes up, add it separately rather than changing
+the current task. Only add a blocker if work really has to stop.
+
+```bash
+tk note 55ka "Token checks pass. Next: test expired tokens, then run the suite."
+tk add "Clean up auth fixtures"
+tk show 55ka                # resume from the last note, not the oldest ready task
+```
+
+`tk ready` lists candidates, not assignments. Two agents can see the same task.
+Coordinate ownership separately. For worktrees that should share a backlog,
+set `TK_TASKS_DIR` to the same absolute store directory in each.
 
 ## Commands
 

@@ -3,21 +3,13 @@
 
 const { spawnSync } = require('child_process')
 
-const BINS = {
-  'darwin-arm64': '@nijaru/tk-darwin-arm64/bin/tk',
-  'darwin-x64':   '@nijaru/tk-darwin-x64/bin/tk',
-  'linux-arm64':  '@nijaru/tk-linux-arm64/bin/tk',
-  'linux-x64':    '@nijaru/tk-linux-x64/bin/tk',
-  'win32-x64':    '@nijaru/tk-win32-x64/bin/tk.exe',
-}
-
 const key = `${process.platform}-${process.arch}`
-const bin = BINS[key]
-
-if (!bin) {
+const pkg = `@nijaru/tk-${key}`
+if (!(pkg in require('../package.json').optionalDependencies)) {
   process.stderr.write(`tk: unsupported platform ${key}\n`)
   process.exit(1)
 }
+const bin = `${pkg}/bin/${process.platform === 'win32' ? 'tk.exe' : 'tk'}`
 
 let resolved
 try {
@@ -27,4 +19,6 @@ try {
   process.exit(1)
 }
 
-process.exit(spawnSync(resolved, process.argv.slice(2), { stdio: 'inherit' }).status ?? 1)
+const result = spawnSync(resolved, process.argv.slice(2), { stdio: 'inherit' })
+if (result.error) process.stderr.write(`tk: ${result.error.message}\n`)
+process.exit(result.status ?? 1)

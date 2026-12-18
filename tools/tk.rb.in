@@ -1,0 +1,36 @@
+class Tk < Formula
+  desc "Minimal task tracker CLI"
+  homepage "https://github.com/nijaru/tk"
+  version "${VERSION}"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/nijaru/tk/releases/download/v${VERSION}/tk_darwin_arm64.tar.gz"
+      sha256 "${SHA_DA}"
+    end
+    on_intel do
+      url "https://github.com/nijaru/tk/releases/download/v${VERSION}/tk_darwin_amd64.tar.gz"
+      sha256 "${SHA_DX}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/nijaru/tk/releases/download/v${VERSION}/tk_linux_arm64.tar.gz"
+      sha256 "${SHA_LA}"
+    end
+    on_intel do
+      url "https://github.com/nijaru/tk/releases/download/v${VERSION}/tk_linux_amd64.tar.gz"
+      sha256 "${SHA_LX}"
+    end
+  end
+
+  def install
+    bin.install "tk"
+  end
+
+  test do
+    system "#{bin}/tk", "--version"
+  end
+end
