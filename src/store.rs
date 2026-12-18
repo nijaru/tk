@@ -14,7 +14,7 @@
 //! event log, which is gone; what replaced it is a short critical section and a
 //! file rename that is either complete or absent.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -545,6 +545,22 @@ pub struct Scan {
     pub issues: Vec<String>,
 }
 
+impl Scan {
+    /// Refuse a graph mutation rather than picking one of two conflicting files.
+    pub(crate) fn unique_entries(self) -> Result<Vec<(PathBuf, Entry)>> {
+        let mut seen = HashSet::new();
+        for (_, entry) in &self.entries {
+            if !seen.insert(&entry.r#ref) {
+                return Err(StoreError::Msg(format!(
+                    "duplicate ref {}; run tk check",
+                    entry.r#ref
+                )));
+            }
+        }
+        Ok(self.entries)
+    }
+}
+
 /// List filter. Defaults to open entries, oldest first.
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
@@ -615,7 +631,8 @@ impl<'a> Store<'a> {
 
         let mut seen: HashMap<String, PathBuf> = HashMap::new();
         let mut paths: Vec<PathBuf> = Vec::new();
-        for entry in dir.flatten() {
+        for entry in dir {
+            let entry = entry?;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             // Files tk writes, and the two a migration leaves behind.
@@ -639,7 +656,6 @@ impl<'a> Store<'a> {
                 // left by an interrupted write, or a stray note. Silence here is
                 // how debris accumulates while `check` keeps saying the store is
                 // fine.
-                // `check` keeps saying the store is fine.
                 scan.issues.push(format!(
                     "{name}: not a tk file (tk writes <ref>-<slug>.json and {STORE_FILE} here)"
                 ));
@@ -720,11 +736,20 @@ impl<'a> Store<'a> {
 
     /// Load one entry by ref.
     pub fn load(&self, r#ref: &str) -> Result<(PathBuf, Entry)> {
-        let scan = self.scan()?;
-        scan.entries
+        let mut matches = self
+            .scan()?
+            .entries
             .into_iter()
-            .find(|(_, entry)| entry.r#ref == r#ref)
-            .ok_or_else(|| StoreError::EntryNotFound(r#ref.to_owned()))
+            .filter(|(_, entry)| entry.r#ref == r#ref);
+        let entry = matches
+            .next()
+            .ok_or_else(|| StoreError::EntryNotFound(r#ref.to_owned()))?;
+        if matches.next().is_some() {
+            return Err(StoreError::Msg(
+                format!("duplicate ref {ref}; run tk check", ref = r#ref),
+            ));
+        }
+        Ok(entry)
     }
 
     /// Resolve and load, with the computed view.
@@ -741,23 +766,16 @@ impl<'a> Store<'a> {
     /// 161 entries, so there is no index and nothing to keep in sync.
     pub fn list(&self, filter: &Filter) -> Result<(Vec<EntryView>, Vec<String>)> {
         let scan = self.scan()?;
-        let known: Vec<Known> = scan
-            .entries
-            .iter()
-            .map(|(path, entry)| Known {
-                r#ref: entry.r#ref.clone(),
-                slug: ids::parse_file_name(&file_name(path))
-                    .map(|k| k.slug)
-                    .unwrap_or_default(),
-                title: entry.title.clone(),
-                state: entry.state,
-            })
-            .collect();
-
+        let states = blocker_states(
+            scan.entries
+                .iter()
+                .map(|(_, e)| (e.r#ref.as_str(), e.state)),
+        );
         let mut views: Vec<EntryView> = scan
             .entries
             .iter()
-            .map(|(path, entry)| view_of(entry, &file_name(path), &known))
+            .filter(|(_, e)| states[e.r#ref.as_str()].is_some())
+            .map(|(path, entry)| make_view(entry, &file_name(path), &states))
             .filter(|view| filter.matches(view))
             .collect();
         views.sort_by(|a, b| {
@@ -796,17 +814,35 @@ impl<'a> Store<'a> {
 
 /// Build the reader's view of an entry. Pure: no filesystem access.
 pub fn view_of(entry: &Entry, file: &str, known: &[Known]) -> EntryView {
-    let by_ref: HashMap<&str, &Known> = known.iter().map(|k| (k.r#ref.as_str(), k)).collect();
+    let states = blocker_states(known.iter().map(|k| (k.r#ref.as_str(), k.state)));
+    make_view(entry, file, &states)
+}
+
+// A duplicate ref cannot prove completion, regardless of filename order.
+fn blocker_states<'a>(
+    entries: impl Iterator<Item = (&'a str, State)>,
+) -> HashMap<&'a str, Option<State>> {
+    let mut states = HashMap::new();
+    for (id, state) in entries {
+        states
+            .entry(id)
+            .and_modify(|s| *s = None)
+            .or_insert(Some(state));
+    }
+    states
+}
+
+fn make_view(entry: &Entry, file: &str, by_ref: &HashMap<&str, Option<State>>) -> EntryView {
     let mut unresolved_blockers = Vec::new();
     let mut blocking = Vec::new();
     for blocker in &entry.blocked_by {
-        match by_ref.get(blocker.as_str()) {
+        match by_ref.get(blocker.as_str()).copied().flatten() {
             // Not in the store: counts as blocking, never as done.
             None => {
                 unresolved_blockers.push(blocker.clone());
                 blocking.push(blocker.clone());
             }
-            Some(known) if known.state == State::Open => blocking.push(blocker.clone()),
+            Some(State::Open) => blocking.push(blocker.clone()),
             Some(_) => {}
         }
     }
@@ -976,53 +1012,69 @@ pub fn check_integrity(ctx: &Ctx) -> Result<Vec<String>> {
     Ok(issues)
 }
 
-/// Report every `blocked_by` loop once, as a readable path.
 fn cycles(entries: &[(PathBuf, Entry)]) -> Vec<String> {
-    let graph: HashMap<&str, &[String]> = entries
-        .iter()
-        .map(|(_, e)| (e.r#ref.as_str(), e.blocked_by.as_slice()))
-        .collect();
-    let mut found: BTreeMap<Vec<&str>, Vec<String>> = BTreeMap::new();
+    blocking_loops(entries, None)
+        .into_iter()
+        .map(|p| format!("blocking loop: {p}"))
+        .collect()
+}
 
-    fn walk<'g>(
-        node: &'g str,
-        graph: &'g HashMap<&'g str, &'g [String]>,
-        stack: &mut Vec<&'g str>,
-        found: &mut BTreeMap<Vec<&'g str>, Vec<String>>,
-    ) {
-        if stack.contains(&node) {
-            let start = stack.iter().position(|n| *n == node).unwrap_or(0);
-            let mut loop_refs: Vec<&str> = stack[start..].to_vec();
-            loop_refs.push(node);
-            let mut key = loop_refs.clone();
-            key.sort_unstable();
-            key.dedup();
-            found
-                .entry(key)
-                .or_insert_with(|| loop_refs.iter().map(|r| (*r).to_owned()).collect());
-            return;
+/// Walk the whole graph for check, or only loops closed by a proposed edge.
+/// The stack is the actual path, not the set of all visited siblings.
+pub(crate) fn blocking_loops<'a>(
+    entries: &'a [(PathBuf, Entry)],
+    proposed: Option<(&'a str, &'a str)>,
+) -> Vec<String> {
+    let mut graph: HashMap<&str, Vec<&str>> = entries
+        .iter()
+        .map(|(_, e)| {
+            (
+                e.r#ref.as_str(),
+                e.blocked_by.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    let roots = match proposed {
+        Some((own, blocker)) => {
+            graph.insert(own, vec![blocker]);
+            vec![own]
         }
-        if stack.len() > 64 {
-            return;
+        None => entries.iter().map(|(_, e)| e.r#ref.as_str()).collect(),
+    };
+    let mut visited = HashSet::new();
+    let mut active = HashMap::new();
+    let mut loops = Vec::new();
+    for root in roots {
+        if !visited.insert(root) {
+            continue;
         }
-        stack.push(node);
-        for next in graph.get(node).copied().unwrap_or_default() {
-            if graph.contains_key(next.as_str()) {
-                walk(next, graph, stack, found);
+        let mut stack = vec![(root, graph[root].iter())];
+        active.insert(root, 0);
+        while let Some((node, edges)) = stack.last_mut() {
+            let Some(&next) = edges.next() else {
+                active.remove(node);
+                stack.pop();
+                continue;
+            };
+            if let Some(&start) = active.get(next) {
+                if proposed.is_some() && next != root {
+                    continue;
+                }
+                let mut path: Vec<_> = stack[start..].iter().map(|(id, _)| *id).collect();
+                path.push(next);
+                loops.push(path.join(" -> "));
+                if proposed.is_some() {
+                    return loops;
+                }
+            } else if let Some(edges) = graph.get(next)
+                && visited.insert(next)
+            {
+                active.insert(next, stack.len());
+                stack.push((next, edges.iter()));
             }
         }
-        stack.pop();
     }
-
-    let mut out = Vec::new();
-    for (_, entry) in entries {
-        let mut stack = Vec::new();
-        walk(&entry.r#ref, &graph, &mut stack, &mut found);
-    }
-    for (_key, cycle) in found {
-        out.push(format!("blocking loop: {}", cycle.join(" -> ")));
-    }
-    out
+    loops
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,20 +1392,64 @@ mod tests {
 
     #[test]
     fn check_finds_a_blocking_loop_however_long() {
-        let entries: Vec<(PathBuf, Entry)> = ["a7b3", "b7c4", "c7d5"]
-            .iter()
-            .enumerate()
-            .map(|(i, r#ref)| {
-                let mut entry = Entry::new((*r#ref).into(), "t".into(), "c".into());
-                let next = ["a7b3", "b7c4", "c7d5"][(i + 1) % 3];
-                entry.blocked_by = vec![next.to_owned()];
-                (PathBuf::from(format!("{name}.json", name = r#ref)), entry)
+        let entries: Vec<_> = (0..100)
+            .map(|i| {
+                let mut entry = Entry::new(format!("{i:04}"), "t".into(), "c".into());
+                entry.blocked_by = vec![format!("{:04}", (i + 1) % 100)];
+                (PathBuf::new(), entry)
             })
             .collect();
         let issues = cycles(&entries);
         assert_eq!(issues.len(), 1, "{issues:?}");
-        assert!(issues[0].contains("a7b3"), "{issues:?}");
+        assert!(issues[0].contains("0099 -> 0000"), "{issues:?}");
         assert!(issues[0].contains("->"), "{issues:?}");
+    }
+
+    #[test]
+    fn proposed_loop_omits_siblings_and_ignores_unrelated_cycles() {
+        let entries: Vec<_> = [
+            ("a", vec!["b", "c"]),
+            ("b", vec!["d"]),
+            ("c", vec!["d"]),
+            ("d", vec!["b", "e"]),
+        ]
+        .into_iter()
+        .map(|(id, blockers)| {
+            let mut entry = Entry::new(id.into(), "t".into(), "c".into());
+            entry.blocked_by = blockers.into_iter().map(String::from).collect();
+            (PathBuf::new(), entry)
+        })
+        .collect();
+        assert_eq!(blocking_loops(&entries, None), ["b -> d -> b"]);
+        assert!(blocking_loops(&entries, Some(("f", "a"))).is_empty());
+        assert_eq!(
+            blocking_loops(&entries, Some(("e", "a"))),
+            ["e -> a -> b -> d -> e"]
+        );
+    }
+
+    #[test]
+    fn duplicate_blocker_never_makes_a_task_ready() {
+        let (_dir, ctx) = store();
+        let txn = ctx.txn().unwrap();
+        let a = txn.create("Alpha", "now").unwrap().entry;
+        let mut b = txn.create("Beta", "now").unwrap().entry;
+        b.blocked_by.push(a.r#ref.clone());
+        txn.write(&b, None).unwrap();
+        let mut duplicate = a.clone();
+        duplicate.state = State::Done;
+        txn.write_as(&duplicate, "zzz", None).unwrap();
+        let store = txn.store();
+        let (ready, issues) = store
+            .list(&Filter {
+                blocked: Some(false),
+                ..Filter::default()
+            })
+            .unwrap();
+        assert!(ready.is_empty());
+        assert!(!issues.is_empty());
+        assert!(store.get(&a.r#ref).is_err());
+        assert!(store.get(&b.r#ref).unwrap().is_waiting());
     }
 
     #[test]

@@ -191,42 +191,14 @@ fn resolve_blockers(txn: &Txn<'_>, own: &str, refs: &[String]) -> Result<Vec<Str
 /// that silently vanishes is a task that silently becomes ready.
 fn resolve_blocker(txn: &Txn<'_>, own: &str, blocker: &str) -> Result<String> {
     let blocker_ref = txn.resolve(blocker)?;
-    if blocker_ref == own {
-        return Err(StoreError::WouldCycle {
-            blocked: own.to_owned(),
-            path: format!("{own} -> {own}"),
-        });
-    }
-    if let Some(path) = would_cycle(txn, own, &blocker_ref)? {
+    let entries = txn.store().scan()?.unique_entries()?;
+    if let Some(path) = crate::store::blocking_loops(&entries, Some((own, &blocker_ref))).pop() {
         return Err(StoreError::WouldCycle {
             blocked: own.to_owned(),
             path,
         });
     }
     Ok(blocker_ref)
-}
-
-/// Walk `blocker`'s own blockers looking for `own`. Returns the loop, for the
-/// message, rather than a bare yes.
-fn would_cycle(txn: &Txn<'_>, own: &str, blocker: &str) -> Result<Option<String>> {
-    let mut seen: Vec<String> = vec![blocker.to_owned()];
-    let mut stack = vec![blocker.to_owned()];
-    while let Some(current) = stack.pop() {
-        if current == own {
-            seen.push(current);
-            return Ok(Some(seen.join(" -> ")));
-        }
-        let Ok((_, entry)) = txn.load(&current) else {
-            continue;
-        };
-        for next in &entry.blocked_by {
-            if !seen.contains(next) {
-                seen.push(next.clone());
-                stack.push(next.clone());
-            }
-        }
-    }
-    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +343,7 @@ pub fn purge(txn: &Txn<'_>, input: &str) -> Result<Purge> {
     let deleted = crate::store::view_of(&entry, &crate::store::file_name(&path), &known);
 
     let mut unblocked = Vec::new();
-    for (other_path, mut other) in txn.store().scan()?.entries {
+    for (other_path, mut other) in txn.store().scan()?.unique_entries()? {
         if other.r#ref == r#ref {
             continue;
         }
@@ -485,11 +457,13 @@ mod tests {
         let err = add_blocker(&txn, &a.entry.r#ref, &c.entry.r#ref, NOW).unwrap_err();
         match err {
             StoreError::WouldCycle { path, .. } => {
-                assert!(
-                    path.contains("a7") || path.contains(&a.entry.r#ref),
-                    "{path}"
+                assert_eq!(
+                    path,
+                    format!(
+                        "{} -> {} -> {} -> {}",
+                        a.entry.r#ref, c.entry.r#ref, b.entry.r#ref, a.entry.r#ref
+                    )
                 );
-                assert!(path.contains("->"), "{path}");
             }
             other => panic!("expected a refusal, got {other:?}"),
         }

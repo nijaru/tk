@@ -57,31 +57,27 @@ impl List {
             limit: self.limit.unwrap_or(0),
         })
     }
-
-    pub fn run(self, ctx: &AppCtx, command: &'static str) -> miette::Result<()> {
-        ctx.require_store()?;
-        let filter = self.filter()?;
-        let store = ctx.store.store()?;
-        let (views, issues) = store.list(&filter)?;
-        let human = format::render_list(&views, empty_hint(command == "ready"), ctx.color);
-        ctx.emit(command, &views, None, issues, || human);
-        Ok(())
-    }
 }
 
-fn empty_hint(ready: bool) -> &'static str {
-    if ready {
-        "nothing ready: no open, unblocked entries"
-    } else {
-        "no entries"
-    }
+fn list(ctx: &AppCtx, command: &'static str, filter: Filter) -> miette::Result<()> {
+    ctx.require_store()?;
+    let (views, issues) = ctx.store.store()?.list(&filter)?;
+    ctx.emit(command, &views, None, issues, || {
+        let hint = if command == "ready" {
+            "nothing ready: no open, unblocked entries"
+        } else {
+            "no entries"
+        };
+        format::render_list(&views, hint, ctx.color)
+    });
+    Ok(())
 }
 
 impl RunWith<AppCtx> for List {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        self.run(&ctx, "list")
+        list(&ctx, "list", self.filter()?)
     }
 }
 
@@ -103,22 +99,17 @@ impl RunWith<AppCtx> for Ready {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        ctx.require_store()?;
-        // The same filter `list` would take, spelled out: open, and nothing in
-        // the way. `ready` is not a concept of its own.
-        let filter = Filter {
-            search: self.search.clone().unwrap_or_default(),
-            state: Some(State::Open),
-            label: self.label.clone().unwrap_or_default(),
-            blocked: Some(false),
-            include_closed: false,
-            limit: self.limit.unwrap_or(0),
-        };
-        let store = ctx.store.store()?;
-        let (views, issues) = store.list(&filter)?;
-        let human = format::render_list(&views, empty_hint(true), ctx.color);
-        ctx.emit("ready", &views, None, issues, || human);
-        Ok(())
+        list(
+            &ctx,
+            "ready",
+            Filter {
+                search: self.search.unwrap_or_default(),
+                label: self.label.unwrap_or_default(),
+                blocked: Some(false),
+                limit: self.limit.unwrap_or(0),
+                ..Filter::default()
+            },
+        )
     }
 }
 
