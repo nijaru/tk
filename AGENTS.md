@@ -38,5 +38,5 @@ For manual checks use a disposable `TK_TASKS_DIR`; never migrate a real store
 as a test. Exercise add, bare listing, `ls -r`, `ls -a`, show, note, done, and check.
 
 The Cargo package is `tk-cli`, the executable is `tk`. Release archives also
-supply the Homebrew formula and npm platform packages. Verify packaging with
+supply the Homebrew formula and one cross-platform npm bundle. Verify packaging with
 `cargo publish --dry-run --locked`; publishing is a separate decision.

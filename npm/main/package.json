@@ -13,12 +13,5 @@
   },
   "engines": {
     "node": ">=14"
-  },
-  "optionalDependencies": {
-    "@nijaru/tk-darwin-arm64": "0.2.0",
-    "@nijaru/tk-darwin-x64": "0.2.0",
-    "@nijaru/tk-linux-arm64": "0.2.0",
-    "@nijaru/tk-linux-x64": "0.2.0",
-    "@nijaru/tk-win32-x64": "0.2.0"
   }
 }

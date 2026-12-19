@@ -123,10 +123,22 @@ jobs:
         with:
           path: dist/archives
           merge-multiple: true
-      - name: Prepare npm packages and test a local install
+      - name: Bundle all five binaries and test an offline npm install
         run: |
-          node tools/package-npm.mjs
-          npm install --prefix dist/smoke --offline --ignore-scripts dist/npm/main.tgz dist/npm/linux-x64.tgz
+          mkdir dist/npm
+          cp -R npm/main/. dist/npm/
+          cp README.md LICENSE dist/npm/
+          test "$(jq -r .version dist/npm/package.json)" = "$VERSION"
+          for os in darwin linux; do
+            for cpu in arm64 x64; do
+              archive="dist/archives/tk_${os}_${cpu/x64/amd64}.tar.gz"
+              tar -xOzf "$archive" ./tk > "dist/npm/bin/$os-$cpu"
+              chmod 755 "dist/npm/bin/$os-$cpu"
+            done
+          done
+          unzip -p dist/archives/tk_windows_amd64.zip tk.exe > dist/npm/bin/win32-x64.exe
+          npm pack ./dist/npm --ignore-scripts --pack-destination dist
+          npm install --prefix dist/smoke --offline --ignore-scripts "./dist/nijaru-tk-$VERSION.tgz"
           test "$(dist/smoke/node_modules/.bin/tk --version)" = "tk $VERSION"
       - name: Prepare Homebrew formula
         run: |
@@ -141,12 +153,10 @@ jobs:
       - name: Check npm availability before creating a release
         if: ${{ !inputs.dry_run }}
         run: |
-          for name in $(jq -r '.name, (.optionalDependencies | keys[])' npm/main/package.json); do
-            status=$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/$name/$VERSION")
-            if [[ "$status" != 404 ]]; then
-              echo "Cannot publish $name@$VERSION (registry returned $status)"; exit 1
-            fi
-          done
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@nijaru%2ftk/$VERSION")
+          if [[ "$status" != 404 ]]; then
+            echo "Cannot publish @nijaru/tk@$VERSION (registry returned $status)"; exit 1
+          fi
       - name: Create GitHub release from the tested commit
         if: ${{ !inputs.dry_run }}
         env:
@@ -167,9 +177,6 @@ jobs:
             commit -m "tk v$VERSION"
           git -C dist/tap push origin HEAD:main
 
-      - name: Publish the tested npm tarballs, wrapper last
+      - name: Publish the tested npm bundle
         if: ${{ !inputs.dry_run }}
-        run: |
-          for pkg in dist/npm/*-*.tgz dist/npm/main.tgz; do
-            npm publish "$pkg" --provenance --access public
-          done
+        run: npm publish "./dist/nijaru-tk-$VERSION.tgz" --provenance --access public
