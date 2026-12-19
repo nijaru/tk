@@ -1,21 +1,21 @@
 ---
 name: tk
-description: Use when planning a milestone or sprint, tracking multi-part work, or resuming a task in a project that uses tk.
+description: Use when asked to use tk or when planning, executing, or resuming multi-part work in a project that uses tk.
 ---
 
-Start with the current goal. Use `tk` to find existing work and
-`tk show REF` to recover the details before adding tasks.
+Run `tk` to find open work. Read relevant tasks with `tk show REF`.
+Reuse matching tasks. For planning-only requests, propose changes without writing.
 
-Split the active milestone into outcomes you can verify separately.
-For example, “resume interrupted uploads” and “retry failed uploads”
-can each be tested and closed independently. Keep implementation steps
-within the task and distant milestones broad.
+Split the active milestone into separately verifiable outcomes. If one
+part can be accepted while another is blocked, track them separately.
+Keep implementation steps within a task and future milestones broad.
 
-- `tk add "Title" -d "Goal and completion criteria"` — capture an outcome.
-- `tk note REF "Finding or next step"` — save context another session would need.
-- `tk done REF "Outcome"` — close verified work.
-- `tk ls -r` — list unblocked tasks.
-
-If a discovery doesn't block the current goal, capture it for later
-rather than switching focus. After closing a task, check what remains
-against the milestone before choosing the next one.
+- Create missing tasks with `tk add "Outcome" -d "How to verify it"`.
+  Add `--after REF` only for a required prerequisite.
+- Stay on the selected outcome. Save worthwhile tangents for later
+  unless they block it.
+- Before switching away from unfinished work, use `tk note REF "…"`
+  to record non-obvious progress, blockers, and the next action.
+- Verify the outcome before `tk done REF "Result and evidence"`.
+  Recheck the requested goal. If unfinished, use `tk ls -r` to choose
+  the next in-scope task. If none is ready, report what’s missing.
