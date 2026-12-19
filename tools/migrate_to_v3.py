@@ -42,6 +42,7 @@ import shutil
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 # --- constants --------------------------------------------------------------
@@ -135,25 +136,25 @@ def now_rfc3339() -> str:
     )
 
 
-def is_parseable_ts(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    text = value.strip()
-    if not text:
-        return False
-    candidate = text[:-1] + "+00:00" if text[-1] in "Zz" else text
-    try:
-        dt.datetime.fromisoformat(candidate)
-    except ValueError:
-        return False
-    return True
-
-
 def keep_ts(value: object) -> str | None:
-    """Return a source timestamp verbatim when it parses; never reformat it."""
-    if isinstance(value, str) and is_parseable_ts(value):
-        return value.strip()
-    return None
+    """Preserve standard stamps (including nanoseconds); expand other ISO forms."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        stamp = dt.datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+        r"(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?",
+        text,
+    ):
+        return text
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(dt.timezone.utc)
+    return stamp.isoformat()
 
 
 def resolve_ts(value: object, fallback: object = None) -> str:
@@ -236,10 +237,10 @@ def valid_ref(value: object) -> bool:
 
 def parse_legacy_log_string(value: str) -> tuple[str, str]:
     """`"<ts>: <msg>"`, a bare timestamp, or a plain message."""
-    if is_parseable_ts(value):
+    if keep_ts(value):
         return value.strip(), ""
     for index, ch in enumerate(value):
-        if ch == ":" and is_parseable_ts(value[:index]):
+        if ch == ":" and keep_ts(value[:index]):
             return value[:index].strip(), value[index + 1 :].lstrip(" \t")
     return "", value
 
@@ -665,7 +666,13 @@ def build_document(entry: Entry, handle_map: dict[str, str], refs: set[str]) -> 
 
     document: dict = {}
     document["ref"] = entry.ref
-    document["title"] = as_text(entry.title)
+    title = as_text(entry.title)
+    if not title.strip() or re.search(r"[\x00-\x1f\x7f-\x9f]", title):
+        raise MigrationError(
+            f"{entry.source}: expected a nonempty, single-line title; "
+            "move extra lines to the description before migrating"
+        )
+    document["title"] = title
     if entry.description and entry.description.strip():
         document["description"] = entry.description
     document["state"] = state
@@ -853,22 +860,19 @@ def run(store: Path, dry_run: bool) -> int:
             "and no task documents"
         )
 
-    # Refuse if v3 entry files are already present. Source files that happen to
-    # look like entry names are excluded -- they are consumed, not collisions.
-    # This runs before the empty-store check so a stray entry file still refuses.
-    source_names = {path.name for path in consumed}
-    conflicts = sorted(
-        path.name
-        for path in store.glob("*.json")
-        if ENTRY_NAME.match(path.name)
-        and not path.name.startswith(".")
-        and path.name not in source_names
-    )
+    # The reader treats every top-level JSON file as a task, including dotfiles.
+    conflicts = sorted(p.name for p in set(store.glob("*.json")) - set(consumed))
     if conflicts:
         raise MigrationError(
-            f"{store} already contains entry files: {', '.join(conflicts)}; "
-            "refusing to overwrite them"
+            f"{store}: unrecognized JSON: {', '.join(conflicts)}; "
+            "move these files out of the store or into a subdirectory first"
         )
+    legacy = store / "legacy"
+    if legacy.is_symlink() or (legacy.exists() and not legacy.is_dir()):
+        raise MigrationError(f"{legacy}: expected a directory for archived sources")
+    mapping = store / "MIGRATION.md"
+    if mapping.exists() or mapping.is_symlink():
+        raise MigrationError(f"move {mapping} aside before migrating")
 
     if not entries:
         raise MigrationError(f"{store}: no entries found to convert")
@@ -884,13 +888,20 @@ def run(store: Path, dry_run: bool) -> int:
     for entry in entries:
         build_document(entry, handle_map, refs)
 
+    graph = TopologicalSorter({e.ref: e.document["blocked_by"] for e in entries})
+    try:
+        graph.prepare()
+    except CycleError as exc:
+        cycle = " -> ".join(exc.args[1])
+        raise MigrationError(f"resolve prerequisite cycle before migrating: {cycle}") from exc
+
     print_plan(store, entries, kind, dry_run)
 
     if not dry_run:
         write_entries(store, entries)
         write_migration_md(store, handle_map)
-        write_format_marker(store)
         move_to_legacy(store, consumed)
+        write_format_marker(store)
 
     print_summary(entries, reused, generated, handle_map, kind, config)
 

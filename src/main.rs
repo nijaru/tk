@@ -209,10 +209,11 @@ fn list_tasks(out: &mut impl Write, tasks: &Tasks, list: List, json: bool) -> Re
                 && list.label.as_ref().is_none_or(|l| t.labels.contains(l))
                 && t.matches(&query)
         })
-        .collect();
-    rows.sort_by_key(|t| std::cmp::Reverse(&t.updated));
+        .map(|t| Ok((model::timestamp(&t.updated)?, t)))
+        .collect::<Result<_>>()?;
+    rows.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
     let mut summaries = vec![];
-    for t in rows {
+    for (_, t) in rows {
         let waiting = t.waiting(tasks);
         if list.ready && !waiting.is_empty() {
             continue;
@@ -255,10 +256,16 @@ fn show(out: &mut impl Write, task: &Task, tasks: &Tasks) -> Result<()> {
         writeln!(out, "\n{}", task.description)?;
     }
     for note in &task.log {
+        // A date-only log entry doesn't imply that someone worked at midnight.
+        let format = if note.ts.len() == 10 {
+            "%Y-%m-%d"
+        } else {
+            "%Y-%m-%d %H:%M UTC"
+        };
         writeln!(
             out,
             "\n{}  {}",
-            note.ts.get(..16).unwrap_or(&note.ts),
+            model::timestamp(&note.ts)?.format(format),
             note.msg
         )?;
     }

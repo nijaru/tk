@@ -88,6 +88,38 @@ fn capture_resume_and_close() {
 }
 
 #[test]
+fn list_orders_instants_without_rewriting_original_timestamps() {
+    let tmp = store();
+    let d = tmp.path();
+    let stamps = [
+        "2026-01-01T12:00:00+05:00",
+        "2026-01-01T09:00:00.000000001Z",
+        "2026-01-01T09:00:00Z",
+        "2026-01-01T08:00:00",
+        "2026-01-01",
+    ];
+    for ts in stamps {
+        let id = run(d, &["add", ts]);
+        let mut task = show(d, &id);
+        task["updated"] = ts.into();
+        task["log"] = json!([{"ts":ts,"msg":"test"}]);
+        std::fs::write(d.join(format!(".tasks/{id}.json")), task.to_string()).unwrap();
+        if ts == stamps[0] {
+            assert!(run(d, &["show", &id]).contains("2026-01-01 07:00 UTC"));
+        }
+    }
+    let rows: Vec<Value> = serde_json::from_str(&run(d, &["-j"])).unwrap();
+    let times: Vec<_> = rows
+        .iter()
+        .map(|t| t["updated"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        times,
+        [stamps[1], stamps[2], stamps[3], stamps[0], stamps[4]]
+    );
+}
+
+#[test]
 fn exact_refs_only_and_guarded_replacements() {
     let tmp = store();
     let d = tmp.path();

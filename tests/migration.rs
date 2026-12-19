@@ -124,7 +124,7 @@ fn v0_fixture() -> (tempfile::TempDir, PathBuf) {
             "project": "proj", "ref": "b7c4", "title": "Write the parser",
             "description": " \n\t",
             "status": "cancelled", "priority": "low", "labels": [],
-            "logs": null, "created_at": "2026-01-02T00:00:00Z", "updated_at": "2026-01-05T00:00:00Z"
+            "logs": null, "created_at": "2026-01-02T00:00:00.123456789Z", "updated_at": "2026-01-05 00:00"
         }),
     );
     write(
@@ -273,6 +273,8 @@ fn a_v0_store_converts_to_the_documented_shape() {
     let parser = entry_with_title(&store, "Write the parser");
     assert_eq!(done["blocked_by"], serde_json::json!([parser["ref"]]));
     assert!(parser.get("description").is_none());
+    assert_eq!(parser["created"], "2026-01-02T00:00:00.123456789Z");
+    assert_eq!(parser["updated"], "2026-01-05T00:00:00");
     assert_eq!(parser["state"], "dropped", "cancelled becomes dropped");
     assert!(
         parser["done"].as_str().is_some(),
@@ -349,6 +351,63 @@ fn a_v1_store_converts_by_folding_its_events() {
     assert!(!store.join("records").exists());
     assert!(store.join("legacy/store.json").exists());
     assert!(store.join("legacy/records").is_dir());
+}
+
+fn assert_preflight_error(store: &Path, reason: &str) {
+    let snapshot = || {
+        let mut files: Vec<_> = std::fs::read_dir(store)
+            .unwrap()
+            .map(|item| {
+                let path = item.unwrap().path();
+                let data = std::fs::read(&path).ok();
+                (path, data)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = snapshot();
+    for args in [&["--dry-run"][..], &[]] {
+        let out = migrate(store, args);
+        assert!(!out.status.success(), "{}", summary(&out));
+        assert!(summary(&out).contains(reason), "{}", summary(&out));
+        assert_eq!(snapshot(), before);
+    }
+}
+
+#[test]
+fn unrelated_json_is_reported_before_moving_sources() {
+    if python3().is_none() {
+        return;
+    }
+    for (_dir, store) in [v0_fixture(), v1_fixture()] {
+        for name in ["metadata.json", ".hidden.json"] {
+            let path = store.join(name);
+            std::fs::write(&path, "{}").unwrap();
+            assert_preflight_error(&store, name);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn invalid_titles_and_cycles_are_rejected_before_conversion() {
+    if python3().is_none() {
+        return;
+    }
+    let (_dir, store) = v0_fixture();
+    let path = store.join("proj-b7c4.json");
+    let mut task: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for title in ["", "   ", "first\nsecond", "one\ttwo"] {
+        task["title"] = title.into();
+        std::fs::write(&path, task.to_string()).unwrap();
+        assert_preflight_error(&store, "single-line title");
+    }
+    task["title"] = "Fixed".into();
+    task["blocked_by"] = serde_json::json!(["proj-a7b3"]);
+    std::fs::write(path, task.to_string()).unwrap();
+    assert_preflight_error(&store, "prerequisite cycle");
 }
 
 #[test]

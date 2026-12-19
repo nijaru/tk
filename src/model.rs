@@ -1,4 +1,5 @@
 use anyhow::{Result, bail, ensure};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -52,6 +53,21 @@ pub struct Task {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
+// Legacy dates and zone-less times use UTC. Keep the original spelling on disk
+// and in JSON: callers can pass updated straight back to --if-updated.
+pub fn timestamp(ts: &str) -> Result<DateTime<Utc>> {
+    if let Ok(stamp) = DateTime::parse_from_rfc3339(ts) {
+        return Ok(stamp.to_utc());
+    }
+    if let Ok(local) = ts.parse::<NaiveDateTime>() {
+        return Ok(local.and_utc());
+    }
+    if let Ok(date) = ts.parse::<NaiveDate>() {
+        return Ok(date.and_time(chrono::NaiveTime::MIN).and_utc());
+    }
+    bail!("invalid timestamp: {ts}")
+}
+
 impl Task {
     pub fn new(tasks: &Tasks, title: String, now: &str) -> Result<Self> {
         for _ in 0..128 {
@@ -96,12 +112,7 @@ impl Task {
             .chain(&self.done)
             .chain(self.log.iter().map(|n| &n.ts))
         {
-            ensure!(
-                chrono::DateTime::parse_from_rfc3339(ts).is_ok()
-                    || ts.parse::<chrono::NaiveDate>().is_ok()
-                    || ts.parse::<chrono::NaiveDateTime>().is_ok(),
-                "invalid timestamp: {ts}"
-            );
+            timestamp(ts)?;
         }
         Ok(())
     }

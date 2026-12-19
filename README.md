@@ -21,7 +21,7 @@ labels: auth
 
 Return 401 instead of retrying.
 
-2026-01-10T12:00  Reproduced with a cached token. Next: check the refresh path.
+2026-01-10 12:00 UTC  Reproduced with a cached token. Next: check the refresh path.
 $ tk done 55ka 'Added a regression test. Auth tests pass.'
 55ka
 ```
@@ -120,6 +120,8 @@ TK_TASKS_DIR=/path/to/.tasks tk check
 The offline importer reads legacy task documents or event records, moves
 consumed files into `legacy/`, and writes a handle map in `MIGRATION.md`.
 Review the dry run for unresolved references and fields that won't carry over.
+Move unrelated top-level JSON into a subdirectory and move extra title lines
+into descriptions before importing. Dates without a time zone use UTC.
 Don't run it on a format-3 store.
 
 ## Development
@@ -131,7 +133,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets -- --test-threads=3
 ```
 
-The migration tests use Python 3. `tk __usage_spec__` emits a command spec
+The importer and migration tests use Python 3.9 or newer. `tk __usage_spec__` emits a command spec
 for the [usage CLI](https://usage.jdx.dev/).
 
 [MIT](LICENSE)
