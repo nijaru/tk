@@ -1,12 +1,16 @@
 ---
 name: tk
-description: Use when planning, tracking, or resuming work with the tk task tracker.
+description: Use when planning, tracking, or resuming work with tk.
 ---
 
-Run `tk` to see open tasks and `tk show REF` to pick up where work left off.
+Track outcomes, not individual steps. Skip trivial work.
 
-Track outcomes, not individual steps. Reuse existing tasks and skip routine work.
+- `tk` — list open tasks.
+- `tk ls -r` — find unblocked work.
+- `tk show REF` — recover context before resuming.
+- `tk add "Title" -d "Goal and completion criteria"` — capture work.
+- `tk note REF "Finding or next step"` — preserve progress.
+- `tk done REF "Outcome"` — close verified work.
 
-- `tk add "Title" -d "What needs to be true when done"` prints the new ref.
-- `tk note REF "What changed, what remains, and where to start"` before a handoff or compaction.
-- `tk done REF "How it was verified"` once the outcome is confirmed.
+Reuse existing tasks. Before handoff or compaction, record anything
+the next session would otherwise need to rediscover.
