@@ -10,6 +10,7 @@ use std::{
     env,
     io::{self, Write},
 };
+use unicode_width::UnicodeWidthStr;
 
 fn main() -> std::process::ExitCode {
     match run(Cli::parse()) {
@@ -209,34 +210,53 @@ fn list_tasks(out: &mut impl Write, tasks: &Tasks, list: List, json: bool) -> Re
                 && list.label.as_ref().is_none_or(|l| t.labels.contains(l))
                 && t.matches(&query)
         })
-        .map(|t| Ok((model::timestamp(&t.updated)?, t)))
+        .map(|t| Ok((model::timestamp(&t.updated)?, t, t.waiting(tasks))))
         .collect::<Result<_>>()?;
-    rows.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
-    let mut summaries = vec![];
-    for (_, t) in rows {
-        let waiting = t.waiting(tasks);
-        if list.ready && !waiting.is_empty() {
-            continue;
-        }
-        if json {
-            summaries.push(json!({"ref":t.r#ref,"title":t.title,"state":t.state,"labels":t.labels,"waiting":waiting,"updated":t.updated}));
-        } else {
-            write!(out, "{}  ", t.r#ref)?;
-            if list.all {
-                write!(out, "{:<7}  ", t.state.name())?;
-            }
-            write!(out, "{}", t.title)?;
-            if !t.labels.is_empty() {
-                write!(out, "  [{}]", t.labels.join(", "))?;
-            }
-            if t.state == State::Open && !waiting.is_empty() {
-                write!(out, "  after {}", waiting.join(", "))?;
-            }
-            writeln!(out)?;
-        }
-    }
+    rows.retain(|(_, _, waiting)| !list.ready || waiting.is_empty());
+    rows.sort_by_key(|(stamp, _, _)| std::cmp::Reverse(*stamp));
     if json {
+        let summaries: Vec<_> = rows
+            .into_iter()
+            .map(|(_, t, waiting)| {
+                json!({
+                    "ref": t.r#ref, "title": t.title, "state": t.state,
+                    "labels": t.labels, "waiting": waiting, "updated": t.updated
+                })
+            })
+            .collect();
         writeln!(out, "{}", serde_json::to_string(&summaries)?)?;
+        return Ok(());
+    }
+
+    // One long title shouldn't push every other row's metadata off screen.
+    let width = rows
+        .iter()
+        .map(|(_, t, _)| t.title.width())
+        .max()
+        .unwrap_or(0)
+        .min(48);
+    for (_, t, waiting) in rows {
+        write!(out, "{}  ", t.r#ref)?;
+        if list.all {
+            write!(out, "{:<7}  ", t.state.name())?;
+        }
+        write!(out, "{}", t.title)?;
+        let blocked = t.state == State::Open && !waiting.is_empty();
+        if blocked || !t.labels.is_empty() {
+            write!(
+                out,
+                "{:pad$}",
+                "",
+                pad = width.saturating_sub(t.title.width())
+            )?;
+        }
+        if !t.labels.is_empty() {
+            write!(out, "  [{}]", t.labels.join(", "))?;
+        }
+        if blocked {
+            write!(out, "  after {}", waiting.join(", "))?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }

@@ -55,6 +55,26 @@ fn pipe(dir: &Path, args: &[&str], text: &str) -> String {
 }
 
 #[test]
+fn list_aligns_annotations_by_display_width_without_trailing_spaces() {
+    let tmp = store();
+    let d = tmp.path();
+    let a = run(d, &["add", "東京", "-l", "ui"]);
+    let b = run(d, &["add", "Review", "--after", &a]);
+    let c = run(d, &["add", "Plain"]);
+    let rows = run(d, &[]);
+    assert!(
+        rows.lines()
+            .any(|line| line == format!("{a}  東京    [ui]"))
+    );
+    assert!(
+        rows.lines()
+            .any(|line| line == format!("{b}  Review  after {a}"))
+    );
+    assert!(rows.lines().any(|line| line == format!("{c}  Plain")));
+    assert_eq!(run(d, &["ls", "東京"]), format!("{a}  東京  [ui]"));
+}
+
+#[test]
 fn capture_resume_and_close() {
     let tmp = store();
     let d = tmp.path();
