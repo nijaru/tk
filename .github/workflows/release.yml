@@ -50,7 +50,8 @@ jobs:
             target: aarch64-apple-darwin
             archive: tk_darwin_arm64.tar.gz
             bin: tk
-          - os: macos-15-intel
+          # Build both Mac targets on Apple Silicon; Rosetta runs the x64 smoke test.
+          - os: macos-15
             target: x86_64-apple-darwin
             archive: tk_darwin_amd64.tar.gz
             bin: tk
@@ -67,6 +68,7 @@ jobs:
             archive: tk_windows_amd64.zip
             bin: tk.exe
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
