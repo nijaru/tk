@@ -12,7 +12,7 @@ pub struct AppCtx {
 }
 
 /// Minimal task tracker. One JSON document per task in .tasks/ — no daemon, no
-/// index, no database. Run with no arguments to see what is ready.
+/// index, no database. Run with no arguments to see open tasks.
 #[derive(Cli)]
 #[usage(bin = "tk", version)]
 pub struct Cli {
@@ -25,7 +25,7 @@ pub struct Cli {
     /// Task store directory: exact path, must already exist (no discovery)
     #[usage(long = "tasks-dir", global, value_name = "DIR")]
     pub tasks_dir: Option<String>,
-    /// What to do; with nothing, show what is ready
+    /// What to do; with nothing, show open tasks
     #[usage(subcommand)]
     pub command: Option<Commands>,
 }
@@ -40,7 +40,7 @@ impl RunWith<AppCtx> for Cli {
     fn run_with(self, ctx: AppCtx) -> Self::Output {
         match self.command {
             Some(command) => command.run_with(ctx),
-            None => crate::commands::Ready::default().run_with(ctx),
+            None => crate::commands::List::default().run_with(ctx),
         }
     }
 }
@@ -82,23 +82,18 @@ pub enum Commands {
     Block(crate::commands::Block),
     /// Remove a blocker dependency
     Unblock(crate::commands::Unblock),
-    /// Delete a task
-    #[usage(alias = "rm")]
-    Purge(crate::commands::Purge),
     /// Check store integrity (non-zero exit on findings)
     #[usage(alias = "ck")]
     Check(crate::commands::Check),
     /// Print the resolved task store location
     Path(crate::commands::StorePath),
-    /// Apply a batch of intents from stdin under one lock
-    Apply(crate::commands::Apply),
 }
 
 pub fn run() -> miette::Result<()> {
     let cli = Cli::parse();
     let json = cli.json;
     // Captured before the command is consumed by dispatch.
-    let command = cli.command.as_ref().map_or("ready", |c| c.name());
+    let command = cli.command.as_ref().map_or("list", |c| c.name());
     // Store errors convert through `?` rather than `into_diagnostic()`, which
     // would hide the concrete error type and lose the failure's kind.
     let result: miette::Result<()> = (|| {
@@ -174,10 +169,8 @@ impl Commands {
             Self::Edit(_) => "edit",
             Self::Block(_) => "block",
             Self::Unblock(_) => "unblock",
-            Self::Purge(_) => "purge",
             Self::Check(_) => "check",
             Self::Path(_) => "path",
-            Self::Apply(_) => "apply",
         }
     }
 }

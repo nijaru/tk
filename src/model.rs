@@ -1,18 +1,5 @@
 //! The record: one entry, one JSON document, and nothing else.
-//!
-//! Nine keys, every one of them used by a real workflow or needed by `ready`.
-//!
-//! Measurement decided this shape. The content of a real store is short
-//! single-line strings — descriptions median 196 characters with 0% containing a
-//! newline, log messages median 326 with 1 in 337 containing one — so the format
-//! that handles long strings correctly and needs no parser of its own wins over
-//! the one that is nicer for prose nobody writes.
-//!
-//! The vocabulary is measured too. Three states, no priority, no project: across
-//! 169 real entries `priority` was never set to anything but its default,
-//! `project` was always the store's own name, and of five statuses two were used
-//! twice and one (`active`) was a claim the tool cannot enforce. Labels carry
-//! urgency; `created` carries order.
+//! A description specifies the work; log entries record what happened.
 
 use std::fmt;
 
@@ -83,14 +70,14 @@ where
 }
 
 /// One entry, exactly as it appears on disk.
-///
-/// Field order is the file's key order, and the fields always written are
-/// written even when empty, so the document has one shape rather than several.
+/// Description is optional so older format-3 documents need no migration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(rename = "ref")]
     pub r#ref: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub state: State,
     #[serde(default, deserialize_with = "null_vec")]
     pub labels: Vec<String>,
@@ -115,6 +102,7 @@ impl Entry {
         Self {
             r#ref,
             title,
+            description: None,
             state: State::Open,
             labels: Vec::new(),
             created: created.clone(),
@@ -138,9 +126,7 @@ pub struct EntryView {
     /// never as done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_blockers: Vec<String>,
-    /// Blockers that are still in the way: unresolved ones, and ones whose entry
-    /// is still open. A blocker that is done or dropped is no longer a blocker,
-    /// which is what makes `ready` mean "can be started now".
+    /// Only an unambiguous done task satisfies a prerequisite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocking: Vec<String>,
     /// The file this entry lives in.
@@ -202,6 +188,7 @@ mod tests {
         Entry {
             r#ref: "a7b3".into(),
             title: "Rewrite the auth layer".into(),
+            description: None,
             state: State::Open,
             labels: vec!["backend".into()],
             created: "2026-01-10T12:00:00Z".into(),

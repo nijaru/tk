@@ -87,6 +87,7 @@ LIST_SET = {
 # and counted so nothing disappears silently.
 V0_MAPPED = {
     "title",
+    "description",
     "ref",
     "status",
     "labels",
@@ -106,6 +107,7 @@ V1_MAPPED = {
     "alias",
     "legacy_aliases",
     "title",
+    "description",
     "status",
     "state",
     "labels",
@@ -374,6 +376,7 @@ class Entry:
     old_handles: list[str]
     identity_keys: list[str]
     title: object
+    description: str | None
     state_raw: object
     created_raw: object
     updated_raw: object
@@ -467,6 +470,7 @@ def build_v0_entry(path: Path, data: dict) -> Entry:
         old_handles=old_handles,
         identity_keys=list(old_handles),
         title=data.get("title"),
+        description=as_optional_text(data.get("description")),
         state_raw=data.get("status"),
         created_raw=data.get("created_at"),
         updated_raw=data.get("updated_at"),
@@ -568,6 +572,7 @@ def build_v1_entry(path: Path) -> Entry:
         old_handles=old_handles,
         identity_keys=[ident, alias, *legacy_aliases],
         title=state.get("title"),
+        description=as_optional_text(state.get("description")),
         state_raw=state_raw,
         created_raw=state.get("created_at"),
         updated_raw=state.get("updated_at"),
@@ -699,6 +704,8 @@ def build_document(entry: Entry, handle_map: dict[str, str], refs: set[str]) -> 
     document: dict = {}
     document["ref"] = entry.ref
     document["title"] = as_text(entry.title)
+    if entry.description and entry.description.strip():
+        document["description"] = entry.description
     document["state"] = state
     document["labels"] = labels
     document["created"] = created

@@ -1,31 +1,23 @@
-//! Changing an entry: state, labels, blockers, the log, and the multi-field edit.
-//!
-//! Every one of these is a thin wrapper: resolve, call the operation, print the
-//! resulting document. What a change *means* is in [`crate::ops`], which is why
-//! `apply` cannot disagree with any of them.
-
-use usage::{Args, RunWith};
-
+//! Convert CLI arguments to one task change.
 use crate::cli::AppCtx;
 use crate::format;
 use crate::model::State;
-use crate::ops::{self, Edit as EditFields};
-use crate::store::{Result, Txn};
+use crate::ops::{self, Edit as Fields, Target};
+use usage::{Args, RunWith};
 
-/// Resolve a ref, then refuse if the caller read an older revision.
-///
-/// Inside the transaction, so nothing can change between the check and the
-/// write it protects.
-fn target(txn: &Txn<'_>, input: &str, rev: Option<&str>) -> Result<String> {
-    ops::resolve_rev(txn, input, rev)
-}
-
-/// Print the entry a change produced.
-fn emit_view(ctx: &AppCtx, command: &'static str, view: crate::model::EntryView) {
-    let rev = Some(view.rev.clone());
-    ctx.emit(command, &view, rev, Vec::new(), || {
+fn update(
+    ctx: &AppCtx,
+    command: &'static str,
+    input: &str,
+    rev: Option<String>,
+    fields: Fields,
+) -> miette::Result<()> {
+    let target = Target::Existing(input, rev.as_deref());
+    let view = ops::save(&ctx.store.txn()?, target, fields, &ctx.now())?;
+    ctx.emit(command, &view, Some(view.rev.clone()), Vec::new(), || {
         format::render_summary(&view)
     });
+    Ok(())
 }
 
 /// Add a log entry to a task
@@ -44,49 +36,16 @@ impl RunWith<AppCtx> for Note {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        ctx.require_store()?;
-        let now = ctx.now();
-        let message = self.message.join(" ");
-        let txn = ctx.store.txn()?;
-        let r#ref = target(&txn, &self.r#ref, self.if_rev.as_deref())?;
-        let view = ops::add_log(&txn, &r#ref, &message, &now)?;
-        drop(txn);
-        emit_view(&ctx, "note", view);
-        Ok(())
-    }
-}
-
-/// Move a task to a state: open, done, or dropped
-#[derive(Args, Debug)]
-pub struct StateCmd {
-    /// Ref, or part of a title
-    pub r#ref: String,
-    /// open, done, or dropped
-    pub state: String,
-    /// Refuse if the entry changed since this revision was read
-    #[usage(long = "if-rev", value_name = "REV")]
-    pub if_rev: Option<String>,
-}
-
-impl StateCmd {
-    /// The one path every state change takes, so `done`, `drop`, and `open`
-    /// cannot drift from each other.
-    pub fn set(
-        ctx: &AppCtx,
-        command: &'static str,
-        r#ref: String,
-        raw: &str,
-        rev: Option<String>,
-    ) -> miette::Result<()> {
-        ctx.require_store()?;
-        let state = State::parse(raw)?;
-        let now = ctx.now();
-        let txn = ctx.store.txn()?;
-        let r#ref = target(&txn, &r#ref, rev.as_deref())?;
-        let view = ops::set_state(&txn, &r#ref, state, &now)?;
-        drop(txn);
-        emit_view(ctx, command, view);
-        Ok(())
+        update(
+            &ctx,
+            "note",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                note: Some(self.message.join(" ")),
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -95,6 +54,8 @@ impl StateCmd {
 pub struct Done {
     /// Ref, or part of a title
     pub r#ref: String,
+    /// Optional outcome to append to the log
+    pub message: Option<String>,
     /// Refuse if the entry changed since this revision was read
     #[usage(long = "if-rev", value_name = "REV")]
     pub if_rev: Option<String>,
@@ -104,7 +65,17 @@ impl RunWith<AppCtx> for Done {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        StateCmd::set(&ctx, "done", self.r#ref, "done", self.if_rev)
+        update(
+            &ctx,
+            "done",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                state: Some(State::Done),
+                note: self.message,
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -113,6 +84,8 @@ impl RunWith<AppCtx> for Done {
 pub struct Drop {
     /// Ref, or part of a title
     pub r#ref: String,
+    /// Optional outcome to append to the log
+    pub message: Option<String>,
     /// Refuse if the entry changed since this revision was read
     #[usage(long = "if-rev", value_name = "REV")]
     pub if_rev: Option<String>,
@@ -122,7 +95,17 @@ impl RunWith<AppCtx> for Drop {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        StateCmd::set(&ctx, "drop", self.r#ref, "dropped", self.if_rev)
+        update(
+            &ctx,
+            "drop",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                state: Some(State::Dropped),
+                note: self.message,
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -140,7 +123,16 @@ impl RunWith<AppCtx> for Open {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        StateCmd::set(&ctx, "open", self.r#ref, "open", self.if_rev)
+        update(
+            &ctx,
+            "open",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                state: Some(State::Open),
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -164,28 +156,25 @@ impl RunWith<AppCtx> for Label {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        ctx.require_store()?;
         for change in &self.changes {
-            if !change.starts_with(['+', '-']) {
-                return Err(ctx
-                    .fail(
-                        "label",
-                        crate::output::code::INVALID_INPUT,
-                        &format!(
-                            "labels change by delta: use +{change} or -{change} (tk edit --label replaces the set)"
-                        ),
-                        &serde_json::Value::Null,
-                        Vec::new(),
-                    ));
+            if !change.starts_with(['+', '-']) || change[1..].trim().is_empty() {
+                return Err(crate::store::StoreError::InvalidInput(
+                    "labels change by delta: use +tag or -tag (tk edit --label replaces the set)"
+                        .into(),
+                )
+                .into());
             }
         }
-        let now = ctx.now();
-        let txn = ctx.store.txn()?;
-        let r#ref = target(&txn, &self.r#ref, self.if_rev.as_deref())?;
-        let view = ops::edit_labels(&txn, &r#ref, &self.changes, &now)?;
-        drop(txn);
-        emit_view(&ctx, "label", view);
-        Ok(())
+        update(
+            &ctx,
+            "label",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                labels: self.changes,
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -206,19 +195,16 @@ impl RunWith<AppCtx> for Block {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        ctx.require_store()?;
-        let now = ctx.now();
-        let txn = ctx.store.txn()?;
-        let r#ref = target(&txn, &self.r#ref, self.if_rev.as_deref())?;
-        let mut view = None;
-        for blocker in &self.blocker {
-            view = Some(ops::add_blocker(&txn, &r#ref, blocker, &now)?);
-        }
-        drop(txn);
-        if let Some(view) = view {
-            emit_view(&ctx, "block", view);
-        }
-        Ok(())
+        update(
+            &ctx,
+            "block",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                add_blockers: self.blocker,
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -239,19 +225,16 @@ impl RunWith<AppCtx> for Unblock {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        ctx.require_store()?;
-        let now = ctx.now();
-        let txn = ctx.store.txn()?;
-        let r#ref = target(&txn, &self.r#ref, self.if_rev.as_deref())?;
-        let mut view = None;
-        for blocker in &self.blocker {
-            view = Some(ops::remove_blocker(&txn, &r#ref, blocker, &now)?);
-        }
-        drop(txn);
-        if let Some(view) = view {
-            emit_view(&ctx, "unblock", view);
-        }
-        Ok(())
+        update(
+            &ctx,
+            "unblock",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                remove_blockers: self.blocker,
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -263,9 +246,9 @@ pub struct Edit {
     /// New title
     #[usage(short = 't', long)]
     pub title: Option<String>,
-    /// Move the file to a new slug (the ref never changes)
-    #[usage(long)]
-    pub slug: Option<String>,
+    /// New description, - for stdin, or an empty string to clear
+    #[usage(short = 'd', long)]
+    pub description: Option<String>,
     /// Replace the whole label set
     #[usage(short = 'l', long, delimiter = ',')]
     pub label: Vec<String>,
@@ -292,43 +275,28 @@ pub struct Edit {
     pub if_rev: Option<String>,
 }
 
-impl Edit {
-    pub fn fields(&self) -> EditFields {
-        EditFields {
-            title: self.title.clone(),
-            slug: self.slug.clone(),
-            labels: (!self.label.is_empty()).then(|| self.label.clone()),
-            add_labels: self.add_label.clone(),
-            remove_labels: self.remove_label.clone(),
-            blockers: (!self.blocked_by.is_empty()).then(|| self.blocked_by.clone()),
-            add_blockers: self.add_block.clone(),
-            remove_blockers: self.remove_block.clone(),
-            note: self.note.clone(),
-        }
-    }
-}
-
 impl RunWith<AppCtx> for Edit {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
-        ctx.require_store()?;
-        let fields = self.fields();
-        if fields.is_empty() {
-            return Err(ctx.fail(
-                "edit",
-                crate::output::code::INVALID_INPUT,
-                "nothing to change: pass a field, or see 'tk edit --help'",
-                &serde_json::Value::Null,
-                Vec::new(),
-            ));
-        }
-        let now = ctx.now();
-        let txn = ctx.store.txn()?;
-        let r#ref = target(&txn, &self.r#ref, self.if_rev.as_deref())?;
-        let view = ops::apply_edit(&txn, &r#ref, &fields, &now)?;
-        drop(txn);
-        emit_view(&ctx, "edit", view);
-        Ok(())
+        let mut labels = self.label;
+        labels.extend(self.add_label.into_iter().map(|s| format!("+{s}")));
+        labels.extend(self.remove_label.into_iter().map(|s| format!("-{s}")));
+        update(
+            &ctx,
+            "edit",
+            &self.r#ref,
+            self.if_rev,
+            Fields {
+                title: self.title,
+                description: super::add::description(self.description)?,
+                labels,
+                blockers: (!self.blocked_by.is_empty()).then_some(self.blocked_by),
+                add_blockers: self.add_block,
+                remove_blockers: self.remove_block,
+                note: self.note,
+                ..Default::default()
+            },
+        )
     }
 }

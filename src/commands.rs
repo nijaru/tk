@@ -1,20 +1,14 @@
 //! Subcommand implementations.
-//!
-//! Every command is the same three steps: resolve what it names, call one
-//! [`crate::ops`] function, print what came back. Nothing here decides what a
-//! change means — that lives in `ops`, so `apply` and the commands cannot drift.
 
 mod add;
-mod batch;
 mod edit;
 mod list;
 mod misc;
 
 pub use add::{Add, Init};
-pub use batch::Apply;
 pub use edit::{Block, Done, Drop, Edit, Label, Note, Open, Unblock};
 pub use list::{List, Ready, Show};
-pub use misc::{Check, Purge, StorePath};
+pub use misc::{Check, StorePath};
 
 use miette::Result;
 

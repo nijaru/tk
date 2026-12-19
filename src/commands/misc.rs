@@ -1,64 +1,8 @@
-//! Deleting, checking, and locating the store.
-
-use usage::{Args, RunWith};
+//! Checking and locating the store.
 
 use crate::cli::AppCtx;
-use crate::format;
-use crate::ops;
 use crate::store;
-
-/// Delete a task
-#[derive(Args, Debug)]
-pub struct Purge {
-    /// Ref, or part of a title
-    pub r#ref: String,
-    /// Say what would be deleted, and delete nothing
-    #[usage(long)]
-    pub dry_run: bool,
-    /// Refuse if the entry changed since this revision was read
-    #[usage(long = "if-rev", value_name = "REV")]
-    pub if_rev: Option<String>,
-}
-
-impl RunWith<AppCtx> for Purge {
-    type Output = miette::Result<()>;
-
-    fn run_with(self, ctx: AppCtx) -> Self::Output {
-        ctx.require_store()?;
-        let txn = ctx.store.txn()?;
-        let r#ref = ops::resolve_rev(&txn, &self.r#ref, self.if_rev.as_deref())?;
-        let outcome = if self.dry_run {
-            ops::Purge {
-                deleted: txn.store().get(&r#ref)?,
-                unblocked: txn
-                    .store()
-                    .scan()?
-                    .entries
-                    .into_iter()
-                    .filter(|(_, e)| e.blocked_by.iter().any(|b| b == &r#ref))
-                    .map(|(_, e)| e.r#ref)
-                    .collect(),
-            }
-        } else {
-            ops::purge(&txn, &r#ref)?
-        };
-        drop(txn);
-
-        let deleted = outcome.deleted.entry.r#ref.clone();
-        let title = outcome.deleted.entry.title.clone();
-        let unblocked = outcome.unblocked.clone();
-        let dry_run = self.dry_run;
-        ctx.emit("purge", &outcome, None, Vec::new(), move || {
-            let verb = if dry_run { "would delete" } else { "deleted" };
-            let mut line = format!("{verb} {deleted}  {}", format::truncate(&title, 60));
-            if !unblocked.is_empty() {
-                line.push_str(&format!("\nunblocked: {}", unblocked.join(", ")));
-            }
-            line
-        });
-        Ok(())
-    }
-}
+use usage::{Args, RunWith};
 
 /// Check store integrity (non-zero exit on findings)
 #[derive(Args, Debug)]

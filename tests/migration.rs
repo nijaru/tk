@@ -111,7 +111,7 @@ fn v0_fixture() -> (tempfile::TempDir, PathBuf) {
         "a7b3",
         serde_json::json!({
             "project": "proj", "ref": "a7b3", "title": "Rewrite the auth layer",
-            "description": "A long description that v2 has no field for.",
+            "description": "Auth plan:\n\n    Keep sessions intact.\n",
             "status": "done", "priority": "high",
             "labels": ["Backend", "backend", "api"],
             "logs": ["2026-01-10: did a thing", {"ts": "2026-01-11T09:00:00Z", "msg": "second"}],
@@ -130,6 +130,7 @@ fn v0_fixture() -> (tempfile::TempDir, PathBuf) {
         "b7c4",
         serde_json::json!({
             "project": "proj", "ref": "b7c4", "title": "Write the parser",
+            "description": " \n\t",
             "status": "cancelled", "priority": "low", "labels": [],
             "logs": null, "created_at": "2026-01-02T00:00:00Z", "updated_at": "2026-01-05T00:00:00Z"
         }),
@@ -156,7 +157,7 @@ fn v1_fixture() -> (tempfile::TempDir, PathBuf) {
     let id = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
     let created = serde_json::json!({
         "id": id, "alias": "z9y8", "legacy_aliases": ["proj-old2"], "project": "proj",
-        "title": "V1 thing", "description": null, "status": "open", "priority": "medium",
+        "title": "V1 thing", "description": "Original", "status": "open", "priority": "medium",
         "labels": [], "parent": null, "blocked_by": [], "logs": [],
         "created_at": "2026-03-01T00:00:00Z", "updated_at": "2026-03-01T00:00:00Z",
         "completed_at": null, "archived_at": null, "checkpoint": null,
@@ -165,6 +166,7 @@ fn v1_fixture() -> (tempfile::TempDir, PathBuf) {
     let events = [
         serde_json::json!({"ts":"2026-03-01T00:00:00Z","writer":"w","op":"created","data":created}),
         serde_json::json!({"ts":"2026-03-02T00:00:00Z","writer":"w","op":"log","data":{"msg":"first"}}),
+        serde_json::json!({"ts":"2026-03-02T12:00:00Z","writer":"w","op":"description","data":"Updated:\n  Keep indentation."}),
         // `status`, `checkpoint`, and `labels.add` carry a bare value: v1's
         // folder deserialised the event's `data` directly as the field type.
         serde_json::json!({"ts":"2026-03-03T00:00:00Z","writer":"w","op":"labels.add","data":["backend"]}),
@@ -206,14 +208,8 @@ fn a_v0_store_converts_to_the_documented_shape() {
     let text = summary(&out);
     assert!(text.contains("entries converted:   3"), "{text}");
     // Dropped fields are counted, never silently discarded.
-    for field in [
-        "description",
-        "priority",
-        "project",
-        "due_date",
-        "estimate",
-        "parent",
-    ] {
+    assert!(!text.contains("description"), "{text}");
+    for field in ["priority", "project", "due_date", "estimate", "parent"] {
         assert!(
             text.contains(field),
             "{field} should be reported as dropped: {text}"
@@ -240,6 +236,10 @@ fn a_v0_store_converts_to_the_documented_shape() {
 
     // The done entry kept its completion time and everything v2 has a field for.
     let done = entry_with_title(&store, "Rewrite the auth layer");
+    assert_eq!(
+        done["description"],
+        "Auth plan:\n\n    Keep sessions intact.\n"
+    );
     assert_eq!(done["state"], "done");
     assert_eq!(done["done"], serde_json::json!("2026-01-10T12:00:00Z"));
     assert_eq!(
@@ -280,6 +280,9 @@ fn a_v0_store_converts_to_the_documented_shape() {
     // A blocker is remapped to the new store's ref for the same entry.
     let parser = entry_with_title(&store, "Write the parser");
     assert_eq!(done["blocked_by"], serde_json::json!([parser["ref"]]));
+    let raw = std::fs::read(store.join("b7c4-write-the-parser.json")).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert!(document.get("description").is_none());
     assert_eq!(parser["state"], "dropped", "cancelled becomes dropped");
     assert!(
         parser["done"].as_str().is_some(),
@@ -323,6 +326,7 @@ fn a_v1_store_converts_by_folding_its_events() {
     );
 
     let entry = entry_with_title(&store, "V1 thing");
+    assert_eq!(entry["description"], "Updated:\n  Keep indentation.");
     assert_eq!(entry["state"], "done", "the folded status");
     assert_eq!(entry["labels"], serde_json::json!(["backend"]));
     let messages: Vec<&str> = entry["log"]

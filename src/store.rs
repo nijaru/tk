@@ -543,28 +543,48 @@ pub struct Scan {
     /// Files that are not readable entries: unparseable JSON, an entry name whose
     /// ref disagrees with its content, a duplicate ref, a stray `.json`.
     pub issues: Vec<String>,
+    // A broken file or dangling dependency still reserves its identity.
+    reserved: HashSet<String>,
 }
 
 impl Scan {
-    /// Refuse a graph mutation rather than picking one of two conflicting files.
-    pub(crate) fn unique_entries(self) -> Result<Vec<(PathBuf, Entry)>> {
-        let mut seen = HashSet::new();
-        for (_, entry) in &self.entries {
-            if !seen.insert(&entry.r#ref) {
-                return Err(StoreError::Msg(format!(
-                    "duplicate ref {}; run tk check",
-                    entry.r#ref
-                )));
-            }
+    pub(crate) fn free_ref(&self) -> Result<String> {
+        (0..100)
+            .map(|_| ids::new_ref())
+            .find(|id| !self.reserved.contains(id))
+            .ok_or(StoreError::RefCollisions(100))
+    }
+
+    pub(crate) fn known(&self) -> Vec<Known> {
+        self.entries
+            .iter()
+            .map(|(path, entry)| Known {
+                r#ref: entry.r#ref.clone(),
+                slug: ids::parse_file_name(&file_name(path))
+                    .map(|k| k.slug)
+                    .unwrap_or_default(),
+                title: entry.title.clone(),
+                state: entry.state,
+            })
+            .collect()
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Result<&(PathBuf, Entry)> {
+        let mut matches = self.entries.iter().filter(|(_, e)| e.r#ref == id);
+        let entry = matches
+            .next()
+            .ok_or_else(|| StoreError::EntryNotFound(id.to_owned()))?;
+        if matches.next().is_some() {
+            return Err(StoreError::Msg(format!("duplicate ref {id}; run tk check")));
         }
-        Ok(self.entries)
+        Ok(entry)
     }
 }
 
 /// List filter. Defaults to open entries, oldest first.
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
-    /// Case-insensitive substring of the title, a label, or the status.
+    /// Case-insensitive substring of the title, description, or a label.
     pub search: String,
     /// An exact state; overrides `include_closed`.
     pub state: Option<State>,
@@ -601,6 +621,10 @@ impl Filter {
         if !self.search.is_empty() {
             let needle = self.search.to_lowercase();
             let hit = entry.title.to_lowercase().contains(&needle)
+                || entry
+                    .description
+                    .as_ref()
+                    .is_some_and(|d| d.to_lowercase().contains(&needle))
                 || entry
                     .labels
                     .iter()
@@ -671,6 +695,8 @@ impl<'a> Store<'a> {
 
         for path in paths {
             let name = file_name(&path);
+            let named = ids::parse_file_name(&name).expect("filtered above");
+            scan.reserved.insert(named.r#ref.clone());
             let data = match fs::read(&path) {
                 Ok(data) => data,
                 Err(e) => {
@@ -685,17 +711,14 @@ impl<'a> Store<'a> {
                     continue;
                 }
             };
-            let named = ids::parse_file_name(&name).expect("filtered above");
-            if !ids::is_valid_ref(&entry.r#ref) {
-                scan.issues.push(format!(
-                    "{name}: ref {:?} is not four characters from the tk alphabet",
-                    entry.r#ref
-                ));
-            } else if entry.r#ref != named.r#ref {
+            scan.reserved.insert(entry.r#ref.clone());
+            scan.reserved.extend(entry.blocked_by.iter().cloned());
+            if entry.r#ref != named.r#ref {
                 scan.issues.push(format!(
                     "{name}: file name says {} but the document says {}",
                     named.r#ref, entry.r#ref
                 ));
+                continue;
             }
             if let Some(previous) = seen.insert(entry.r#ref.clone(), path.clone()) {
                 scan.issues.push(format!(
@@ -712,52 +735,17 @@ impl<'a> Store<'a> {
         Ok(scan)
     }
 
-    /// What the resolver needs: ref, slug, and title for every entry.
-    pub fn known(&self) -> Result<Vec<Known>> {
-        Ok(self
-            .scan()?
-            .entries
-            .into_iter()
-            .map(|(path, entry)| Known {
-                r#ref: entry.r#ref,
-                slug: ids::parse_file_name(&file_name(&path))
-                    .map(|k| k.slug)
-                    .unwrap_or_default(),
-                title: entry.title,
-                state: entry.state,
-            })
-            .collect())
+    #[cfg(test)]
+    fn resolve(&self, input: &str) -> Result<String> {
+        Ok(ids::resolve(&self.scan()?.known(), input)?)
     }
 
-    /// Resolve a ref or part of a title to exactly one ref.
-    pub fn resolve(&self, input: &str) -> Result<String> {
-        Ok(ids::resolve(&self.known()?, input)?)
-    }
-
-    /// Load one entry by ref.
-    pub fn load(&self, r#ref: &str) -> Result<(PathBuf, Entry)> {
-        let mut matches = self
-            .scan()?
-            .entries
-            .into_iter()
-            .filter(|(_, entry)| entry.r#ref == r#ref);
-        let entry = matches
-            .next()
-            .ok_or_else(|| StoreError::EntryNotFound(r#ref.to_owned()))?;
-        if matches.next().is_some() {
-            return Err(StoreError::Msg(
-                format!("duplicate ref {ref}; run tk check", ref = r#ref),
-            ));
-        }
-        Ok(entry)
-    }
-
-    /// Resolve and load, with the computed view.
     pub fn get(&self, input: &str) -> Result<EntryView> {
-        let known = self.known()?;
-        let r#ref = ids::resolve(&known, input)?;
-        let (path, entry) = self.load(&r#ref)?;
-        Ok(view_of(&entry, &file_name(&path), &known))
+        let scan = self.scan()?;
+        let known = scan.known();
+        let id = ids::resolve(&known, input)?;
+        let (path, entry) = scan.find(&id)?;
+        Ok(view_of(entry, &file_name(path), &known))
     }
 
     /// Every entry matching `filter`, oldest first, with the scan's issues.
@@ -789,27 +777,20 @@ impl<'a> Store<'a> {
         }
         Ok((views, scan.issues))
     }
+}
 
-    /// Fingerprint of an entry as it is now on disk.
-    pub fn rev_of(&self, r#ref: &str) -> Result<String> {
-        Ok(fingerprint(&self.load(r#ref)?.1))
-    }
-
-    /// Refuse a write when the entry changed since it was read.
-    pub fn check_rev(&self, r#ref: &str, expected: Option<&str>) -> Result<()> {
-        let Some(expected) = expected else {
-            return Ok(());
-        };
-        let found = self.rev_of(r#ref)?;
-        if found != expected {
+pub(crate) fn check_rev(entry: &Entry, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        let found = fingerprint(entry);
+        if expected != found {
             return Err(StoreError::StaleRevision {
-                entry_ref: r#ref.to_owned(),
+                entry_ref: entry.r#ref.clone(),
                 expected: expected.to_owned(),
                 found,
             });
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Build the reader's view of an entry. Pure: no filesystem access.
@@ -842,8 +823,8 @@ fn make_view(entry: &Entry, file: &str, by_ref: &HashMap<&str, Option<State>>) -
                 unresolved_blockers.push(blocker.clone());
                 blocking.push(blocker.clone());
             }
-            Some(State::Open) => blocking.push(blocker.clone()),
-            Some(_) => {}
+            Some(State::Done) => {}
+            Some(State::Open | State::Dropped) => blocking.push(blocker.clone()),
         }
     }
     EntryView {
@@ -893,82 +874,32 @@ impl<'a> Txn<'a> {
         self.store.ctx
     }
 
-    pub fn known(&self) -> Result<Vec<Known>> {
-        self.store.known()
+    #[cfg(test)]
+    fn load(&self, id: &str) -> Result<(PathBuf, Entry)> {
+        Ok(self.store.scan()?.find(id)?.clone())
     }
 
-    pub fn resolve(&self, input: &str) -> Result<String> {
-        self.store.resolve(input)
-    }
-
-    pub fn load(&self, r#ref: &str) -> Result<(PathBuf, Entry)> {
-        self.store.load(r#ref)
-    }
-
-    /// Mark the moment of a change. Every write should call this first.
-    pub fn touch(entry: &mut Entry, now: &str) {
-        entry.updated = now.to_owned();
-    }
-
-    /// Write one entry, keeping the file it came from when the name changed.
-    ///
-    /// `previous` is the path the entry was read from, if any: the slug lives in
-    /// the filename, so preserving it means reading it back rather than
-    /// re-deriving it from a title that may have changed.
-    pub fn write(&self, entry: &Entry, previous: Option<&Path>) -> Result<PathBuf> {
-        let slug = match previous.and_then(|p| ids::parse_file_name(&file_name(p))) {
-            Some(named) => named.slug,
-            None => ids::slug(&entry.title),
+    /// An edit always writes the original path. Only creation derives a slug.
+    pub(crate) fn write(&self, entry: &Entry, previous: Option<&Path>) -> Result<PathBuf> {
+        let path = match previous {
+            Some(path) => path.to_owned(),
+            None => self
+                .ctx()
+                .entry_path(&entry.r#ref, &ids::slug(&entry.title)),
         };
-        self.write_as(entry, &slug, previous)
-    }
-
-    /// Write one entry under an explicit slug.
-    pub fn write_as(&self, entry: &Entry, slug: &str, previous: Option<&Path>) -> Result<PathBuf> {
-        let path = self.ctx().entry_path(&entry.r#ref, slug);
         let data = serde_json::to_string_pretty(entry).map_err(|e| parse_err("entry", e))?;
         atomic_write(&path, format!("{data}\n").as_bytes())?;
-        // After the new file exists, never before: a crash between the two
-        // leaves two files sharing one ref, which `tk check` reports, rather
-        // than no file at all.
-        if let Some(old) = previous
-            && old != path
-            && old.exists()
-        {
-            fs::remove_file(old).map_err(StoreError::Io)?;
-        }
         Ok(path)
     }
 
-    /// Create an entry: allocate a free ref, derive the slug, write the file.
-    pub fn create(&self, title: &str, now: &str) -> Result<EntryView> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(StoreError::EmptyTitle);
-        }
-        let known = self.known()?;
-        let r#ref = self.free_ref(&known)?;
-        let entry = Entry::new(r#ref, title.to_owned(), now.to_owned());
-        let slug = ids::slug(&entry.title);
-        let path = self.write_as(&entry, &slug, None)?;
-        Ok(view_of(&entry, &file_name(&path), &known))
-    }
-
-    /// Delete an entry file, returning the path it lived at.
-    pub fn delete(&self, r#ref: &str) -> Result<PathBuf> {
-        let (path, _) = self.load(r#ref)?;
-        fs::remove_file(&path).map_err(StoreError::Io)?;
-        Ok(path)
-    }
-
-    fn free_ref(&self, known: &[Known]) -> Result<String> {
-        for _ in 0..100 {
-            let candidate = ids::new_ref();
-            if !known.iter().any(|k| k.r#ref == candidate) {
-                return Ok(candidate);
-            }
-        }
-        Err(StoreError::RefCollisions(100))
+    #[cfg(test)]
+    fn create(&self, title: &str, now: &str) -> Result<EntryView> {
+        crate::ops::save(
+            self,
+            crate::ops::Target::New(title),
+            Default::default(),
+            now,
+        )
     }
 }
 
@@ -1019,25 +950,20 @@ fn cycles(entries: &[(PathBuf, Entry)]) -> Vec<String> {
         .collect()
 }
 
-/// Walk the whole graph for check, or only loops closed by a proposed edge.
-/// The stack is the actual path, not the set of all visited siblings.
+/// Visit each edge once. For an edit, substitute the complete proposed
+/// task and report only loops back to that task.
 pub(crate) fn blocking_loops<'a>(
     entries: &'a [(PathBuf, Entry)],
-    proposed: Option<(&'a str, &'a str)>,
+    proposed: Option<&'a Entry>,
 ) -> Vec<String> {
-    let mut graph: HashMap<&str, Vec<&str>> = entries
+    let mut graph: HashMap<&str, &[String]> = entries
         .iter()
-        .map(|(_, e)| {
-            (
-                e.r#ref.as_str(),
-                e.blocked_by.iter().map(String::as_str).collect(),
-            )
-        })
+        .map(|(_, e)| (e.r#ref.as_str(), e.blocked_by.as_slice()))
         .collect();
     let roots = match proposed {
-        Some((own, blocker)) => {
-            graph.insert(own, vec![blocker]);
-            vec![own]
+        Some(entry) => {
+            graph.insert(&entry.r#ref, &entry.blocked_by);
+            vec![entry.r#ref.as_str()]
         }
         None => entries.iter().map(|(_, e)| e.r#ref.as_str()).collect(),
     };
@@ -1051,7 +977,7 @@ pub(crate) fn blocking_loops<'a>(
         let mut stack = vec![(root, graph[root].iter())];
         active.insert(root, 0);
         while let Some((node, edges)) = stack.last_mut() {
-            let Some(&next) = edges.next() else {
+            let Some(next) = edges.next().map(String::as_str) else {
                 active.remove(node);
                 stack.pop();
                 continue;
@@ -1184,7 +1110,7 @@ mod tests {
 
         let (old_path, mut entry) = txn.load(&view.entry.r#ref).unwrap();
         entry.title = "Rewrite the auth layer, properly".into();
-        Txn::touch(&mut entry, "2026-02-01T00:00:00Z");
+        entry.updated = "2026-02-01T00:00:00Z".into();
         let new_path = txn.write(&entry, Some(&old_path)).unwrap();
 
         assert_eq!(new_path, path, "a title change does not move the file");
@@ -1194,20 +1120,6 @@ mod tests {
             reread.entry.created, view.entry.created,
             "created never moves"
         );
-    }
-
-    #[test]
-    fn an_explicit_slug_moves_the_file_and_leaves_nothing_behind() {
-        let (_dir, ctx) = store();
-        let txn = ctx.txn().unwrap();
-        let view = txn.create("Widget", "2026-01-10T12:00:00Z").unwrap();
-        let old_path = ctx.tasks_dir.join(&view.file);
-
-        let (path, entry) = txn.load(&view.entry.r#ref).unwrap();
-        let moved = txn.write_as(&entry, "gadget", Some(&path)).unwrap();
-        assert_eq!(file_name(&moved), format!("{}-gadget.json", entry.r#ref));
-        assert!(!old_path.exists(), "the old file is gone");
-        assert_eq!(ctx.store().unwrap().known().unwrap().len(), 1);
     }
 
     #[test]
@@ -1421,9 +1333,12 @@ mod tests {
         })
         .collect();
         assert_eq!(blocking_loops(&entries, None), ["b -> d -> b"]);
-        assert!(blocking_loops(&entries, Some(("f", "a"))).is_empty());
+        let mut proposed = Entry::new("f".into(), "t".into(), "c".into());
+        proposed.blocked_by = vec!["a".into()];
+        assert!(blocking_loops(&entries, Some(&proposed)).is_empty());
+        proposed.r#ref = "e".into();
         assert_eq!(
-            blocking_loops(&entries, Some(("e", "a"))),
+            blocking_loops(&entries, Some(&proposed)),
             ["e -> a -> b -> d -> e"]
         );
     }
@@ -1438,7 +1353,8 @@ mod tests {
         txn.write(&b, None).unwrap();
         let mut duplicate = a.clone();
         duplicate.state = State::Done;
-        txn.write_as(&duplicate, "zzz", None).unwrap();
+        txn.write(&duplicate, Some(&ctx.entry_path(&a.r#ref, "zzz")))
+            .unwrap();
         let store = txn.store();
         let (ready, issues) = store
             .list(&Filter {
@@ -1554,13 +1470,12 @@ mod tests {
         let (_dir, ctx) = store();
         let txn = ctx.txn().unwrap();
         let view = txn.create("Alpha", "2026-01-01T00:00:00Z").unwrap();
-        let store = ctx.store().unwrap();
-        assert!(store.check_rev(&view.entry.r#ref, Some(&view.rev)).is_ok());
+        assert!(check_rev(&view.entry, Some(&view.rev)).is_ok());
         assert!(matches!(
-            store.check_rev(&view.entry.r#ref, Some("deadbeef")),
+            check_rev(&view.entry, Some("deadbeef")),
             Err(StoreError::StaleRevision { .. })
         ));
-        assert!(store.check_rev(&view.entry.r#ref, None).is_ok());
+        assert!(check_rev(&view.entry, None).is_ok());
     }
 
     #[test]
@@ -1576,7 +1491,7 @@ mod tests {
 
         let (path, mut entry) = txn.load(&view.entry.r#ref).unwrap();
         entry.labels = vec!["picked-up".into()];
-        Txn::touch(&mut entry, "2026-01-02T00:00:00Z");
+        entry.updated = "2026-01-02T00:00:00Z".into();
         txn.write(&entry, Some(&path)).unwrap();
 
         let raw: serde_json::Value =

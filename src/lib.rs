@@ -1,4 +1,3 @@
-pub mod apply;
 pub mod cli;
 pub mod commands;
 pub mod format;

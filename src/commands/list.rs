@@ -8,9 +8,9 @@ use crate::model::{EntryView, State};
 use crate::store::{Filter, Result};
 
 /// List tasks
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct List {
-    /// Search titles, labels, and status
+    /// Search titles, descriptions, and labels
     #[usage(short = 'q', long)]
     pub search: Option<String>,
     /// Include done and dropped entries
@@ -22,7 +22,7 @@ pub struct List {
     /// Only this label
     #[usage(short = 'l', long)]
     pub label: Option<String>,
-    /// Only blocked entries; --no-blocked for unblocked only
+    /// Only blocked entries
     #[usage(long)]
     pub blocked: bool,
     /// Only unblocked entries
@@ -84,7 +84,7 @@ impl RunWith<AppCtx> for List {
 /// List what can be started now: open, and not waiting on anything
 #[derive(Args, Debug, Default)]
 pub struct Ready {
-    /// Search titles, labels, and status
+    /// Search titles, descriptions, and labels
     #[usage(short = 'q', long)]
     pub search: Option<String>,
     /// Only this label
@@ -135,7 +135,7 @@ impl RunWith<AppCtx> for Show {
         let issues: Vec<String> = view
             .unresolved_blockers
             .iter()
-            .map(|b| format!("{b} is named as a blocker but is not in this store"))
+            .map(|b| format!("{b} is named as a blocker but cannot be resolved uniquely"))
             .collect();
         let rev = Some(view.rev.clone());
         ctx.emit("show", &view, rev, issues, || {

@@ -5,7 +5,16 @@ use usage::{Args, RunWith};
 use crate::cli::AppCtx;
 use crate::format;
 use crate::ops;
-use crate::store::Result;
+use crate::store::{Result, StoreError};
+
+pub(super) fn description(value: Option<String>) -> Result<Option<String>> {
+    match value.as_deref() {
+        Some("-") => Ok(Some(
+            std::io::read_to_string(std::io::stdin()).map_err(StoreError::Io)?,
+        )),
+        _ => Ok(value),
+    }
+}
 
 /// Initialize .tasks/ here
 #[derive(Args, Debug)]
@@ -47,6 +56,9 @@ impl RunWith<AppCtx> for Init {
 pub struct Add {
     /// What needs doing
     pub title: String,
+    /// Task description, or - to read it from stdin
+    #[usage(short = 'd', long)]
+    pub description: Option<String>,
     /// Labels, comma-separated
     #[usage(short = 'l', long, delimiter = ',')]
     pub label: Vec<String>,
@@ -58,35 +70,24 @@ pub struct Add {
     pub quiet: bool,
 }
 
-impl Add {
-    /// Build the entry, then apply everything else that came with it.
-    pub fn apply(self, txn: &crate::store::Txn<'_>, now: &str) -> Result<crate::model::EntryView> {
-        let mut view = ops::create(txn, &self.title, now)?;
-        let edit = ops::Edit {
-            labels: (!self.label.is_empty()).then(|| self.label.clone()),
-            ..Default::default()
-        };
-        if !edit.is_empty() {
-            view = ops::apply_edit(txn, &view.entry.r#ref, &edit, now)?;
-        }
-        for blocker in &self.blocked_by {
-            view = ops::add_blocker(txn, &view.entry.r#ref, blocker, now)?;
-        }
-        Ok(view)
-    }
-}
-
 impl RunWith<AppCtx> for Add {
     type Output = miette::Result<()>;
 
     fn run_with(self, ctx: AppCtx) -> Self::Output {
         ctx.require_store()?;
-        let now = ctx.now();
         let quiet = self.quiet;
-        let view = {
-            let txn = ctx.store.txn()?;
-            self.apply(&txn, &now)?
+        let edit = ops::Edit {
+            description: description(self.description)?,
+            labels: self.label,
+            add_blockers: self.blocked_by,
+            ..Default::default()
         };
+        let view = ops::save(
+            &ctx.store.txn()?,
+            ops::Target::New(&self.title),
+            edit,
+            &ctx.now(),
+        )?;
         let new_ref = view.entry.r#ref.clone();
         let rev = view.rev.clone();
         let title = format::truncate(&view.entry.title, 70);

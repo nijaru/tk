@@ -5,13 +5,12 @@ expression: tree
 === tk ===
 tk 0.2.0
 Minimal task tracker. One JSON document per task in .tasks/ — no daemon, no
-index, no database. Run with no arguments to see what is ready.
+index, no database. Run with no arguments to see open tasks.
 
 Usage: tk [FLAGS] <SUBCOMMAND>
 
 Commands:
   add      Create a task [aliases: new]
-  apply    Apply a batch of intents from stdin under one lock
   block    Add a blocker dependency
   check    Check store integrity (non-zero exit on findings) [aliases: ck]
   done     Mark a task done
@@ -23,7 +22,6 @@ Commands:
   note     Add a log entry [aliases: log]
   open     Reopen a done or dropped task
   path     Print the resolved task store location
-  purge    Delete a task [aliases: rm]
   ready    List what can be started now [aliases: rdy]
   show     Show one task
   unblock  Remove a blocker dependency
@@ -61,16 +59,17 @@ Arguments:
   <TITLE>  What needs doing
 
 Flags:
-  -l, --label <LABEL>     Labels, comma-separated
-  -b, --blocked-by <REF>  A ref this task waits on
-  -q, --quiet             Print only the new ref
-  -h, --help              Print help
+  -d, --description <DESCRIPTION>  Task description, or - to read it from stdin
+  -l, --label <LABEL>             Labels, comma-separated
+  -b, --blocked-by <REF>          A ref this task waits on
+  -q, --quiet                     Print only the new ref
+  -h, --help                      Print help
 
 Global flags:
-  -j, --json              Output as JSON
-  -C, --dir <DIR>         Run in a different directory
-      --tasks-dir <DIR>   Task store directory: exact path, must already exist
-                          (no discovery)
+  -j, --json                      Output as JSON
+  -C, --dir <DIR>                 Run in a different directory
+      --tasks-dir <DIR>           Task store directory: exact path, must already
+                                  exist (no discovery)
 
 === tk list ===
 List tasks
@@ -78,11 +77,11 @@ List tasks
 Usage: tk list [FLAGS]
 
 Flags:
-  -q, --search <SEARCH>  Search titles, labels, and status
+  -q, --search <SEARCH>  Search titles, descriptions, and labels
   -a, --all              Include done and dropped entries
   -s, --state <STATE>    Only this state: open, done, or dropped
   -l, --label <LABEL>    Only this label
-      --blocked          Only blocked entries; --no-blocked for unblocked only
+      --blocked          Only blocked entries
       --unblocked        Only unblocked entries
   -n, --limit <LIMIT>    Show at most this many
   -h, --help             Print help
@@ -99,7 +98,7 @@ List what can be started now
 Usage: tk ready [FLAGS]
 
 Flags:
-  -q, --search <SEARCH>  Search titles, labels, and status
+  -q, --search <SEARCH>  Search titles, descriptions, and labels
   -l, --label <LABEL>    Only this label
   -n, --limit <LIMIT>    Show at most this many
   -h, --help             Print help
@@ -150,10 +149,11 @@ Global flags:
 === tk done ===
 Mark a task done
 
-Usage: tk done [--if-rev <REV>] <REF>
+Usage: tk done [--if-rev <REV>] <REF> [MESSAGE]
 
 Arguments:
-  <REF>  Ref, or part of a title
+  <REF>      Ref, or part of a title
+  [MESSAGE]  Optional outcome to append to the log
 
 Flags:
       --if-rev <REV>     Refuse if the entry changed since this revision was
@@ -169,10 +169,11 @@ Global flags:
 === tk drop ===
 Drop a task without doing it
 
-Usage: tk drop [--if-rev <REV>] <REF>
+Usage: tk drop [--if-rev <REV>] <REF> [MESSAGE]
 
 Arguments:
-  <REF>  Ref, or part of a title
+  <REF>      Ref, or part of a title
+  [MESSAGE]  Optional outcome to append to the log
 
 Flags:
       --if-rev <REV>     Refuse if the entry changed since this revision was
@@ -237,8 +238,8 @@ Arguments:
 
 Flags:
   -t, --title <TITLE>             New title
-      --slug <SLUG>               Move the file to a new slug (the ref never
-                                  changes)
+  -d, --description <DESCRIPTION>  New description, - for stdin, or an empty
+                                  string to clear
   -l, --label <LABEL>             Replace the whole label set
       --add-label <ADD_LABEL>     Add labels
       --remove-label <REMOVE_LABEL>  Remove labels
@@ -296,26 +297,6 @@ Global flags:
       --tasks-dir <DIR>  Task store directory: exact path, must already exist
                          (no discovery)
 
-=== tk purge ===
-Delete a task
-
-Usage: tk purge [--dry-run] [--if-rev <REV>] <REF>
-
-Arguments:
-  <REF>  Ref, or part of a title
-
-Flags:
-      --dry-run          Say what would be deleted, and delete nothing
-      --if-rev <REV>     Refuse if the entry changed since this revision was
-                         read
-  -h, --help             Print help
-
-Global flags:
-  -j, --json             Output as JSON
-  -C, --dir <DIR>        Run in a different directory
-      --tasks-dir <DIR>  Task store directory: exact path, must already exist
-                         (no discovery)
-
 === tk check ===
 Check store integrity (non-zero exit on findings)
 
@@ -337,22 +318,6 @@ Print the resolved task store location
 Usage: tk path
 
 Flags:
-  -h, --help             Print help
-
-Global flags:
-  -j, --json             Output as JSON
-  -C, --dir <DIR>        Run in a different directory
-      --tasks-dir <DIR>  Task store directory: exact path, must already exist
-                         (no discovery)
-
-=== tk apply ===
-Apply a batch of intents from stdin under one lock
-
-Usage: tk apply [-f --file <PATH>] [--dry-run]
-
-Flags:
-  -f, --file <PATH>      Read the batch from a file instead of stdin
-      --dry-run          Report what would change, and change nothing
   -h, --help             Print help
 
 Global flags:

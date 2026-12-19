@@ -57,29 +57,27 @@ fn state_style(state: State) -> Style {
     }
 }
 
-/// One row of the list: ref, state, labels, title.
+/// Keep the task itself visible on narrow terminals, even without labels.
 fn render_row(view: &EntryView, color: bool) -> String {
     let entry = &view.entry;
-    let labels = if entry.labels.is_empty() {
-        String::new()
-    } else {
-        truncate(&entry.labels.join(","), 24)
-    };
-    let title = truncate(&entry.title, 60);
-    format!(
-        "{} | {} | {} | {}{}",
+    let mut row = format!(
+        "{}  {}  {}{}",
         paint(color, &entry.r#ref, Style::Blue),
         paint(
             color,
-            &format!("{:<7}", entry.state),
+            &format!("{:<7}", entry.state.as_str()),
             state_style(entry.state)
         ),
-        paint(color, &format!("{labels:<24}"), Style::Dim),
-        title,
+        truncate(&entry.title, 60),
         blocked_marker(view, color)
-    )
-    .trim_end()
-    .to_owned()
+    );
+    if !entry.labels.is_empty() {
+        row.push_str(&format!(
+            "  {}",
+            paint(color, &truncate(&entry.labels.join(","), 24), Style::Dim)
+        ));
+    }
+    row
 }
 
 /// ` [blocked]` for an entry waiting on something, and a distinct mark when what
@@ -116,7 +114,7 @@ pub fn render_list(views: &[EntryView], empty_hint: &str, color: bool) -> String
     lines.join("\n")
 }
 
-/// The whole document, rendered for a person: fields, criteria, then the log.
+/// Show the specification first; machine metadata stays in JSON.
 pub fn render_detail(view: &EntryView, color: bool) -> String {
     let entry = &view.entry;
     let mut lines = vec![format!(
@@ -125,6 +123,11 @@ pub fn render_detail(view: &EntryView, color: bool) -> String {
         entry.title
     )];
 
+    if let Some(description) = &entry.description {
+        lines.push(String::new());
+        lines.push(description.trim_end().to_owned());
+        lines.push(String::new());
+    }
     let mut field = |label: &str, value: String| {
         if value.is_empty() {
             return;
@@ -168,11 +171,11 @@ pub fn render_detail(view: &EntryView, color: bool) -> String {
     if let Some(done) = &entry.done {
         field("done", timeutil::format_date(done));
     }
-    if !entry.blocked_by.is_empty() {
-        let mut blockers = entry.blocked_by.join(", ");
+    if !view.blocking.is_empty() {
+        let mut blockers = view.blocking.join(", ");
         if !view.unresolved_blockers.is_empty() {
             blockers.push_str(&format!(
-                "  (not in this store: {})",
+                "  (unresolved: {})",
                 view.unresolved_blockers.join(", ")
             ));
         }
@@ -181,9 +184,14 @@ pub fn render_detail(view: &EntryView, color: bool) -> String {
             paint(color, &blockers, Style::Yellow).to_string(),
         );
     }
-    field("file", paint(color, &view.file, Style::Dim).to_string());
-    field("rev", paint(color, &view.rev, Style::Dim).to_string());
 
+    let satisfied: Vec<_> = entry
+        .blocked_by
+        .iter()
+        .filter(|id| !view.blocking.contains(id))
+        .cloned()
+        .collect();
+    field("met", satisfied.join(", "));
     if !entry.log.is_empty() {
         lines.push(String::new());
         lines.push(paint(color, "      log", Style::Dim).to_string());
@@ -245,7 +253,7 @@ mod tests {
     #[test]
     fn a_row_leads_with_the_ref_and_has_no_trailing_space() {
         let row = render_row(&view("Rewrite the auth layer"), false);
-        assert!(row.starts_with("a7b3 | open"), "{row}");
+        assert!(row.starts_with("a7b3  open"), "{row}");
         assert!(row.contains("backend,api"), "{row}");
         assert!(row.contains("Rewrite the auth layer"), "{row}");
         assert_eq!(row, row.trim_end());
@@ -299,7 +307,6 @@ mod tests {
             "backend, api",
             "log",
             "Started with the JWT approach.",
-            "a7b3-rewrite-the-auth-layer.json",
         ] {
             assert!(out.contains(expected), "{expected} missing from:\n{out}");
         }
@@ -317,7 +324,7 @@ mod tests {
         v.unresolved_blockers = vec!["b7c4".into()];
         v.blocking = vec!["b7c4".into()];
         let out = render_detail(&v, false);
-        assert!(out.contains("not in this store: b7c4"), "{out}");
+        assert!(out.contains("unresolved: b7c4"), "{out}");
     }
 
     #[test]

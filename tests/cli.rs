@@ -33,34 +33,12 @@ fn aliases_resolve_in_help() {
         ("rdy", "ready"),
         ("log", "note"),
         ("tag", "label"),
-        ("rm", "purge"),
         ("ck", "check"),
     ] {
         let via_alias = usage::test::help(spec, &[alias], usage::test::Page::Long);
         let via_name = usage::test::help(spec, &[name], usage::test::Page::Long);
         assert_eq!(via_alias, via_name, "{alias} should be {name}");
     }
-}
-
-#[test]
-fn a_bad_state_is_refused_before_it_is_written() {
-    // The CLI cannot express a bad state at all — `done`, `drop`, and `open`
-    // each carry their value — so the only way to ask for one is a batch.
-    let (_tmp, dir) = store();
-    let out = apply(
-        &dir,
-        r#"{"intents": [{"op": "add", "title": "Alpha"}, {"op": "state", "ref": "alpha", "state": "active"}]}"#,
-    );
-    assert!(!out.status.success());
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(envelope["error_code"], "invalid_input");
-    let message = envelope["issues"][0].as_str().unwrap();
-    assert!(message.contains("invalid state"), "{message}");
-    // Refused whole, before any write: an unrepresentable state costs nothing.
-    assert!(
-        payload(&dir, &["ls", "-a"]).as_array().unwrap().is_empty(),
-        "nothing was written"
-    );
 }
 
 // --- Harness ---------------------------------------------------------------
@@ -127,8 +105,7 @@ fn failure_code(dir: &Path, args: &[&str]) -> String {
         .unwrap_or_else(|e| panic!("not JSON: {e}\nstdout: {text}\nstderr: {}", stderr(&out)));
     assert_eq!(envelope["ok"], serde_json::json!(false));
     // The same key set as a success, so a reader never shape-checks. `data` may
-    // carry the structured result of the failure (`check`'s findings, `apply`'s
-    // report); a plain failure leaves it null.
+    // carry the findings from check; a plain failure leaves it null.
     for key in ["ok", "command", "rev", "data", "issues", "error_code"] {
         assert!(envelope.get(key).is_some(), "{key} missing from {text}");
     }
@@ -171,14 +148,14 @@ fn store() -> (tempfile::TempDir, PathBuf) {
 // --- End-to-end ------------------------------------------------------------
 
 #[test]
-fn bare_tk_shows_what_is_ready() {
-    // The question the tool exists for should not need a subcommand.
+fn bare_tk_shows_all_open_tasks() {
     let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Alpha");
+    let first = add(&dir, "Alpha");
+    ok_in(&dir, &["add", "Beta", "-b", &first]);
     let bare = ok_in(&dir, &[]);
-    assert!(bare.contains("Alpha"), "{bare}");
-    assert_eq!(bare, ok_in(&dir, &["ready"]), "bare tk is tk ready");
-    assert!(bare.contains(&r#ref));
+    assert_eq!(bare, ok_in(&dir, &["ls"]));
+    assert!(bare.contains("Beta") && bare.contains(&first));
+    assert!(!ok_in(&dir, &["ready"]).contains("Beta"));
     // A typo is still an error.
     assert!(!run_in(&dir, &["lsit"]).status.success());
 }
@@ -250,7 +227,7 @@ fn the_document_on_disk_is_the_documented_shape() {
         ],
         "key order is part of the format"
     );
-    // Nothing the record no longer has may reappear.
+    // A task created with only a title needs no placeholder description.
     for gone in ["status", "acceptance", "priority", "project", "description"] {
         assert!(!raw.contains(&format!("\"{gone}\"")), "{gone} in {raw}");
     }
@@ -366,16 +343,6 @@ fn editing_many_fields_happens_in_one_write() {
             .unwrap(),
         format!("{ref}-alpha.json", ref = r#ref)
     );
-    // An explicit slug does move it.
-    ok_in(&dir, &["edit", &r#ref, "--slug", "something-else"]);
-    assert_eq!(
-        entry_file(&dir, &r#ref)
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        format!("{ref}-something-else.json", ref = r#ref)
-    );
     assert_eq!(read_entry(&dir, &r#ref)["created"], before["created"]);
 }
 
@@ -433,39 +400,6 @@ fn resolving_by_title_works_and_ambiguity_is_an_error() {
         "not_found"
     );
     assert!(ok_in(&dir, &["show", &b]).contains("Parse the auth header"));
-}
-
-#[test]
-fn purge_removes_an_entry_and_unblocks_what_waited_on_it() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let b = add(&dir, "Beta");
-    ok_in(&dir, &["block", &b, &a]);
-
-    let out = ok_in(&dir, &["purge", &a]);
-    assert!(out.contains(&a), "{out}");
-    assert!(out.contains(&b), "it reports what it unblocked: {out}");
-    assert!(
-        read_entry(&dir, &b)["blocked_by"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(payload(&dir, &["ls"]).as_array().unwrap().len(), 1);
-    assert_eq!(failure_code(&dir, &["show", &a]), "not_found");
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
-}
-
-#[test]
-fn a_purge_dry_run_changes_nothing() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Alpha");
-    let out = ok_in(&dir, &["purge", &r#ref, "--dry-run"]);
-    assert!(out.contains("would delete"), "{out}");
-    assert!(read_entry(&dir, &r#ref)["title"].as_str().is_some());
 }
 
 #[test]
@@ -679,181 +613,115 @@ fn a_hand_added_field_survives_a_tk_write() {
     );
 }
 
-// --- Batches --------------------------------------------------------------
-
-fn apply(dir: &Path, batch: &str) -> Output {
-    apply_with(dir, &["apply", "-j"], batch)
+#[test]
+fn invalid_blockers_never_commit_partial_changes() {
+    let (_tmp, dir) = store();
+    let a = add(&dir, "Alpha");
+    let b = add(&dir, "Beta");
+    let before = payload(&dir, &["ls", "-a"]);
+    for args in [
+        vec!["add", "Ghost", "-l", "test", "-b", &a, "-b", "missing"],
+        vec!["block", &b, &a, "missing"],
+        vec!["edit", &b, "-d", "changed", "--add-block", "missing"],
+    ] {
+        assert!(!run_in(&dir, &args).status.success());
+        assert_eq!(payload(&dir, &["ls", "-a"]), before);
+    }
+    ok_in(&dir, &["block", &b, &a]);
+    let before = read_entry(&dir, &b);
+    assert!(
+        !run_in(&dir, &["unblock", &b, &a, "missing"])
+            .status
+            .success()
+    );
+    assert_eq!(read_entry(&dir, &b), before);
 }
 
-fn apply_with(dir: &Path, args: &[&str], batch: &str) -> Output {
+#[test]
+fn description_and_outcome_survive_as_distinct_fields() {
+    let (_tmp, dir) = store();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tk"))
-        .arg("-C")
-        .arg(dir)
-        .args(args)
+        .current_dir(&dir)
+        .args(["add", "Alpha", "-d", "-", "-q"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn tk apply");
+        .unwrap();
+    let text = "Preserve sessions.\n\n  Test expiry.\n";
     child
         .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(batch.as_bytes())
-        .expect("write batch");
-    child.wait_with_output().expect("apply output")
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let id = stdout(&out).trim().to_owned();
+    assert_eq!(read_entry(&dir, &id)["description"], text);
+    assert!(ok_in(&dir, &["show", &id]).contains(text.trim_end()));
+    assert!(ok_in(&dir, &["ls", "-q", "EXPIRY"]).contains(&id));
+    ok_in(&dir, &["edit", &id, "-d", "Revised"]);
+    ok_in(&dir, &["done", &id, "Verified"]);
+    let entry = read_entry(&dir, &id);
+    assert_eq!(entry["description"], "Revised");
+    assert_eq!(entry["state"], "done");
+    assert_eq!(entry["log"][0]["msg"], "Verified");
+    ok_in(&dir, &["edit", &id, "-d", ""]);
+    assert!(read_entry(&dir, &id).get("description").is_none());
 }
 
 #[test]
-fn a_batch_applies_in_order_and_reports_what_it_did() {
+fn a_multi_field_edit_checks_the_final_graph_and_preserves_the_original_on_error() {
     let (_tmp, dir) = store();
-    let out = apply(
-        &dir,
-        r#"{"intents": [
-            {"op": "add", "title": "Alpha", "labels": ["backend"]},
-            {"op": "add", "title": "Beta"},
-            {"op": "block", "ref": "beta", "blocker": "alpha"},
-            {"op": "note", "ref": "beta", "message": "waiting"},
-            {"op": "state", "ref": "alpha", "state": "done"}
-        ]}"#,
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(envelope["data"]["applied"].as_array().unwrap().len(), 5);
-    assert_eq!(envelope["data"]["failed"], serde_json::Value::Null);
-    assert_eq!(envelope["data"]["dry_run"], serde_json::json!(false));
-    let note = envelope["data"]["note"].as_str().unwrap();
-    assert!(note.contains("not a transaction"), "{note}");
-
-    // The batch really did the work.
-    assert_eq!(payload(&dir, &["ready"]).as_array().unwrap().len(), 1);
+    let a = add(&dir, "Alpha");
+    let b = add(&dir, "Beta");
+    let c = add(&dir, "Gamma");
+    ok_in(&dir, &["block", &b, &a]);
+    let before = read_entry(&dir, &a);
     assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
+        failure_code(
+            &dir,
+            &["edit", &a, "-d", "unsafe", "-b", &c, "--add-block", &b]
+        ),
+        "invalid_input"
     );
-}
-
-#[test]
-fn a_batch_and_the_commands_agree() {
-    // Commands and batch intents call the same operations; this is the test that
-    // caught them disagreeing in v1.
-    let (_tmp, batch_dir) = store();
-    let (_tmp2, cmd_dir) = store();
-
-    let batch = r#"{"intents": [
-        {"op": "add", "title": "Rewrite the auth layer"},
-        {"op": "add", "title": "Write the parser"},
-        {"op": "edit", "ref": "auth", "title": "Rewrite the auth layer, properly",
-         "add_labels": ["backend"], "note": "started"},
-        {"op": "block", "ref": "parser", "blocker": "auth"},
-        {"op": "state", "ref": "parser", "state": "dropped"}
-    ]}"#;
-    let out = apply(&batch_dir, batch);
-    assert!(out.status.success(), "{}", stderr(&out));
-
-    let auth = add(&cmd_dir, "Rewrite the auth layer");
-    let parser = add(&cmd_dir, "Write the parser");
+    assert_eq!(read_entry(&dir, &a), before);
     ok_in(
-        &cmd_dir,
+        &dir,
         &[
             "edit",
-            &auth,
-            "--title",
-            "Rewrite the auth layer, properly",
-            "--add-label",
-            "backend",
-            "-n",
-            "started",
+            &a,
+            "-d",
+            "safe",
+            "-b",
+            &b,
+            "--add-block",
+            &c,
+            "--remove-block",
+            &b,
         ],
     );
-    ok_in(&cmd_dir, &["block", &parser, &auth]);
-    ok_in(&cmd_dir, &["drop", &parser]);
+    let after = read_entry(&dir, &a);
+    assert_eq!(after["blocked_by"], serde_json::json!([c]));
+    assert_eq!(after["description"], "safe");
 
-    let documents = |dir: &Path| -> Vec<serde_json::Value> {
-        let mut out: Vec<serde_json::Value> = payload(dir, &["ls", "-a"])
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|view| {
-                let mut doc = view.clone();
-                doc["ref"] = serde_json::json!("");
-                doc["blocked_by"] = serde_json::json!([]);
-                doc["rev"] = serde_json::json!("");
-                doc["file"] = serde_json::json!("");
-                // Wall-clock stamps differ between the two stores.
-                doc["created"] = serde_json::json!("");
-                doc["updated"] = serde_json::json!("");
-                doc["done"] = serde_json::json!(doc["done"].is_string());
-                if let Some(log) = doc["log"].as_array_mut() {
-                    for line in log {
-                        line["ts"] = serde_json::json!("");
-                    }
-                }
-                doc.as_object_mut().unwrap().remove("blocking");
-                doc.as_object_mut().unwrap().remove("unresolved_blockers");
-                doc
-            })
-            .collect();
-        out.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
-        out
-    };
-    assert_eq!(documents(&batch_dir), documents(&cmd_dir));
+    std::fs::remove_file(entry_file(&dir, &c)).unwrap();
+    assert!(!ok_in(&dir, &["ready"]).contains(&a));
+    ok_in(&dir, &["unblock", &a, &c]);
+    assert!(ok_in(&dir, &["ready"]).contains(&a));
 }
 
 #[test]
-fn a_batch_stops_at_the_first_failure_and_says_so() {
+fn dropping_a_prerequisite_does_not_satisfy_it() {
     let (_tmp, dir) = store();
-    let out = apply(
-        &dir,
-        r#"{"intents": [
-            {"op": "add", "title": "Alpha"},
-            {"op": "note", "ref": "nope", "message": "x"},
-            {"op": "add", "title": "Beta"}
-        ]}"#,
-    );
-    assert!(!out.status.success());
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(envelope["data"]["applied"].as_array().unwrap().len(), 1);
-    assert_eq!(envelope["data"]["failed"]["index"], serde_json::json!(1));
-    assert_eq!(envelope["data"]["not_attempted"], serde_json::json!(1));
-    assert_eq!(envelope["error_code"], "not_found");
-    // What ran, stayed: no rollback, and only one entry exists.
-    assert_eq!(payload(&dir, &["ls"]).as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn a_dry_run_batch_writes_nothing() {
-    let (_tmp, dir) = store();
-    let out = apply_with(
-        &dir,
-        &["apply", "-j", "--dry-run"],
-        r#"{"intents": [{"op": "add", "title": "Alpha"}, {"op": "add", "title": "Beta"}]}"#,
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(envelope["data"]["dry_run"], serde_json::json!(true));
-    assert_eq!(envelope["data"]["applied"].as_array().unwrap().len(), 2);
-    assert!(payload(&dir, &["ls"]).as_array().unwrap().is_empty());
-}
-
-#[test]
-fn a_malformed_batch_is_refused_before_anything_is_written() {
-    let (_tmp, dir) = store();
-    for bad in [
-        "",
-        "{not json",
-        // One shape only.
-        r#"[{"op": "add", "title": "Alpha"}]"#,
-        r#"{"ints": []}"#,
-        // Ops that no longer exist.
-        r#"{"intents": [{"op": "status", "ref": "a7b3", "text": "x"}]}"#,
-        r#"{"intents": [{"op": "nope"}]}"#,
-        r#"{"intents": [{"op": "note", "ref": "a7b3"}]}"#,
-    ] {
-        let out = apply(&dir, bad);
-        assert!(!out.status.success(), "{bad:?} should fail");
-        assert!(payload(&dir, &["ls"]).as_array().unwrap().is_empty());
-    }
+    let a = add(&dir, "Alpha");
+    let b = add(&dir, "Beta");
+    ok_in(&dir, &["block", &b, &a]);
+    ok_in(&dir, &["drop", &a, "No longer needed"]);
+    assert_eq!(read_entry(&dir, &a)["log"][0]["msg"], "No longer needed");
+    assert!(!ok_in(&dir, &["ready"]).contains(&b));
+    ok_in(&dir, &["unblock", &b, &a]);
+    assert!(ok_in(&dir, &["ready"]).contains(&b));
 }
 
 // --- Concurrency ----------------------------------------------------------
