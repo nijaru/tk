@@ -6,16 +6,12 @@ script was not: it runs once per store and then has no reason to exist. Keeping
 it in the binary would mean a permanent reader for a format nobody writes, plus
 its tests and its version gate.
 
-  v3: .tasks/.tk.json ({"format": 3}) + .tasks/<ref>-<slug>.json per entry
+  v3: .tasks/.tk.json ({"format": 3}) + .tasks/<ref>.json per entry
 
 Two source layouts are handled:
 
   v0: .tasks/config.json + .tasks/<project>-<ref>.json        (one doc per task)
   v1: .tasks/store.json (format 2) + .tasks/records/<ulid>.jsonl
-
-The spec this implements is authoritative. In particular it is the JSON format,
-not the Markdown draft: one pretty-printed JSON document per entry, filenames
-`<ref>-<slug>.json`, and a `.tk.json` carrying `{"format": 3}`.
 
 What it does:
 
@@ -54,10 +50,9 @@ from pathlib import Path
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 CROCKFORD_SET = frozenset(CROCKFORD)
 REF_LEN = 4
-SLUG_MAX = 60
 FORMAT = 3
-# A v3 entry filename: <4 crockford chars>-<slug>.json.
-ENTRY_NAME = re.compile(rf"^[{CROCKFORD}]{{4}}-.*\.json$")
+# Recognize earlier slugged files too; never mistake them for legacy input.
+ENTRY_NAME = re.compile(rf"^[{CROCKFORD}]{{4}}(?:-.*)?\.json$")
 # Fixed seed so a --dry-run plan is byte-for-byte the plan a real run writes.
 RNG_SEED = 0x7A2B3C4D
 
@@ -239,23 +234,6 @@ def valid_ref(value: object) -> bool:
     )
 
 
-def slugify(title: object) -> str:
-    out: list[str] = []
-    pending = False
-    for ch in as_text(title):
-        if ch.isascii() and ch.isalnum():
-            if pending and out:
-                out.append("-")
-            pending = False
-            out.append(ch.lower())
-        else:
-            pending = True
-    slug = "".join(out)
-    if len(slug) > SLUG_MAX:
-        slug = slug[:SLUG_MAX].rstrip("-")
-    return slug or "entry"
-
-
 def parse_legacy_log_string(value: str) -> tuple[str, str]:
     """`"<ts>: <msg>"`, a bare timestamp, or a plain message."""
     if is_parseable_ts(value):
@@ -392,8 +370,6 @@ class Entry:
     skipped_logs: int = 0
     ref: str = ""
     reused: bool = False
-    slug: str = ""
-    filename: str = ""
     document: dict = field(default_factory=dict)
     refs_remapped: int = 0
     refs_dropped: list[str] = field(default_factory=list)
@@ -625,20 +601,6 @@ def assign_refs(entries: list[Entry]) -> tuple[int, int]:
     return reused, generated
 
 
-def assign_filenames(entries: list[Entry], reserved: set[str]) -> None:
-    used: set[str] = set()
-    for entry in entries:
-        entry.slug = slugify(entry.title)
-        base = f"{entry.ref}-{entry.slug}"
-        name = f"{base}.json"
-        suffix = 1
-        while name in used or name in reserved:
-            suffix += 1
-            name = f"{base}-{suffix}.json"
-        used.add(name)
-        entry.filename = name
-
-
 def build_handle_map(entries: list[Entry]) -> dict[str, str]:
     handle_map: dict[str, str] = {}
     for entry in entries:
@@ -730,7 +692,7 @@ def write_text_atomic(path: Path, text: str) -> None:
 def write_entries(store: Path, entries: list[Entry]) -> None:
     for entry in entries:
         text = json.dumps(entry.document, indent=2, ensure_ascii=False) + "\n"
-        write_text_atomic(store / entry.filename, text)
+        write_text_atomic(store / f"{entry.ref}.json", text)
 
 
 def write_migration_md(store: Path, handle_map: dict[str, str]) -> None:
@@ -781,7 +743,7 @@ def print_plan(store: Path, entries: list[Entry], kind: str, dry: bool) -> None:
         handle = entry.old_handles[0] if entry.old_handles else entry.source.name
         origin = "reused" if entry.reused else "new"
         print(
-            f"  {handle:<32} -> {entry.ref}  {entry.filename}  "
+            f"  {handle:<32} -> {entry.ref}  {entry.ref}.json  "
             f"[{entry.document['state']}, {origin}]"
         )
         if entry.damaged:
@@ -912,8 +874,10 @@ def run(store: Path, dry_run: bool) -> int:
         raise MigrationError(f"{store}: no entries found to convert")
 
     reused, generated = assign_refs(entries)
-    reserved = {path.name for path in store.iterdir() if path.is_file()}
-    assign_filenames(entries, reserved)
+    for entry in entries:
+        target = store / f"{entry.ref}.json"
+        if target.exists() or target.is_symlink():
+            raise MigrationError(f"refusing to overwrite {target}")
 
     handle_map = build_handle_map(entries)
     refs = {entry.ref for entry in entries}

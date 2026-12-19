@@ -1,887 +1,277 @@
-//! CLI-level tests: help drift, error codes, end-to-end flows, and the
-//! concurrency behaviour the store design is built around.
-//!
-//! The concurrency tests matter more than they did in v1. Now that a mutation
-//! rewrites a whole document, two writers that both read before either wrote can
-//! lose one of the changes, so the store lock is load-bearing rather than an
-//! optimization — these tests assert that it is actually held across the
-//! read-modify-write, and that nothing is silently dropped.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+    time::Duration,
+};
+use tempfile::TempDir;
 
-use std::fs::File;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
-
-use tk::cli::Cli as TkCli;
-
-// --- Spec / help drift -----------------------------------------------------
-
-#[test]
-fn help_tree_snapshot() {
-    let tree = usage::test::help_tree(TkCli::spec(), usage::test::Page::Long);
-    insta::assert_snapshot!(tree);
+fn tk(dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tk"));
+    cmd.current_dir(dir).env_remove("TK_TASKS_DIR");
+    cmd
 }
-
-#[test]
-fn aliases_resolve_in_help() {
-    // Users ask the way they type: alias paths must render the same page.
-    let spec = TkCli::spec();
-    for (alias, name) in [
-        ("ls", "list"),
-        ("new", "add"),
-        ("rdy", "ready"),
-        ("log", "note"),
-        ("tag", "label"),
-        ("ck", "check"),
-    ] {
-        let via_alias = usage::test::help(spec, &[alias], usage::test::Page::Long);
-        let via_name = usage::test::help(spec, &[name], usage::test::Page::Long);
-        assert_eq!(via_alias, via_name, "{alias} should be {name}");
-    }
-}
-
-// --- Harness ---------------------------------------------------------------
-
-fn init(dir: &Path) {
-    let out = Command::new(env!("CARGO_BIN_EXE_tk"))
-        .args(["-C", &dir.display().to_string(), "init"])
-        .output()
-        .expect("spawn tk init");
-    assert!(out.status.success(), "init failed: {}", stderr(&out));
-}
-
-fn run_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tk"))
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("spawn tk")
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn ok_in(dir: &Path, args: &[&str]) -> String {
-    let out = run_in(dir, args);
+fn success(out: Output) -> String {
     assert!(
         out.status.success(),
-        "tk {args:?} failed: {}\n{}",
-        stdout(&out),
-        stderr(&out)
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    stdout(&out)
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
 }
-
-/// The `data` field of a successful `--json` envelope.
-fn payload(dir: &Path, args: &[&str]) -> serde_json::Value {
-    let mut with_json = vec!["-j"];
-    with_json.extend_from_slice(args);
-    let text = ok_in(dir, &with_json);
-    let envelope: serde_json::Value =
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON: {e}\n{text}"));
-    assert_eq!(envelope["ok"], serde_json::json!(true), "{text}");
-    // One shape everywhere: a reader indexes the same keys on every command.
-    for key in ["ok", "command", "rev", "data", "issues", "error_code"] {
-        assert!(envelope.get(key).is_some(), "{key} missing from {text}");
-    }
-    envelope["data"].clone()
+fn run(dir: &Path, args: &[&str]) -> String {
+    success(tk(dir).args(args).output().unwrap())
 }
-
-/// The `error_code` of a failing `--json` envelope.
-fn failure_code(dir: &Path, args: &[&str]) -> String {
-    let mut with_json = vec!["-j"];
-    with_json.extend_from_slice(args);
-    let out = run_in(dir, &with_json);
-    assert!(!out.status.success(), "expected failure for {args:?}");
-    let text = stdout(&out);
-    let envelope: serde_json::Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("not JSON: {e}\nstdout: {text}\nstderr: {}", stderr(&out)));
-    assert_eq!(envelope["ok"], serde_json::json!(false));
-    // The same key set as a success, so a reader never shape-checks. `data` may
-    // carry the findings from check; a plain failure leaves it null.
-    for key in ["ok", "command", "rev", "data", "issues", "error_code"] {
-        assert!(envelope.get(key).is_some(), "{key} missing from {text}");
-    }
-    envelope["error_code"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
+fn fail(dir: &Path, args: &[&str]) -> String {
+    let out = tk(dir).args(args).output().unwrap();
+    assert!(!out.status.success(), "unexpected success: {args:?}");
+    assert!(out.stdout.is_empty());
+    String::from_utf8(out.stderr).unwrap()
 }
-
-fn add(dir: &Path, title: &str) -> String {
-    ok_in(dir, &["add", title, "-q"]).trim().to_owned()
-}
-
-fn entry_file(dir: &Path, r#ref: &str) -> PathBuf {
-    let tasks = dir.join(".tasks");
-    std::fs::read_dir(&tasks)
-        .expect("read store")
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&format!("{ref}-")))
-        })
-        .unwrap_or_else(|| panic!("no file for {ref}"))
-}
-
-fn read_entry(dir: &Path, r#ref: &str) -> serde_json::Value {
-    let text = std::fs::read_to_string(entry_file(dir, r#ref)).expect("read entry");
-    serde_json::from_str(&text).expect("parse entry")
-}
-
-fn store() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().to_path_buf();
-    init(&path);
-    (dir, path)
-}
-
-// --- End-to-end ------------------------------------------------------------
-
-#[test]
-fn bare_tk_shows_all_open_tasks() {
-    let (_tmp, dir) = store();
-    let first = add(&dir, "Alpha");
-    ok_in(&dir, &["add", "Beta", "-b", &first]);
-    let bare = ok_in(&dir, &[]);
-    assert_eq!(bare, ok_in(&dir, &["ls"]));
-    assert!(bare.contains("Beta") && bare.contains(&first));
-    assert!(!ok_in(&dir, &["ready"]).contains("Beta"));
-    // A typo is still an error.
-    assert!(!run_in(&dir, &["lsit"]).status.success());
-}
-
-#[test]
-fn a_task_goes_from_open_to_done() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Rewrite the auth layer");
-    assert_eq!(r#ref.len(), 4);
-
-    // Open, unblocked, and visible.
-    assert!(ok_in(&dir, &["ls"]).contains("Rewrite the auth layer"));
-    assert!(ok_in(&dir, &["ready"]).contains(&r#ref));
-
-    ok_in(&dir, &["note", &r#ref, "started with", "the JWT approach"]);
-    ok_in(&dir, &["label", &r#ref, "+backend"]);
-
-    let entry = read_entry(&dir, &r#ref);
-    assert_eq!(entry["state"], "open");
-    assert_eq!(entry["labels"], serde_json::json!(["backend"]));
-    assert_eq!(entry["log"][0]["msg"], "started with the JWT approach");
-    assert_eq!(entry["done"], serde_json::Value::Null);
-
-    let done = ok_in(&dir, &["done", &r#ref]);
-    assert!(done.contains("done"), "{done}");
-    let entry = read_entry(&dir, &r#ref);
-    assert_eq!(entry["state"], "done");
-    assert!(entry["done"].as_str().is_some(), "closing stamps a time");
-
-    // Done entries leave the default view and `ready`.
-    assert!(!ok_in(&dir, &["ls"]).contains("Rewrite the auth layer"));
-    assert!(ok_in(&dir, &["ls", "-a"]).contains("Rewrite the auth layer"));
-    assert!(!ok_in(&dir, &["ready"]).contains(&r#ref));
-
-    // Reopening forgets the completion time.
-    ok_in(&dir, &["open", &r#ref]);
-    assert_eq!(read_entry(&dir, &r#ref)["done"], serde_json::Value::Null);
-    assert!(ok_in(&dir, &["ready"]).contains(&r#ref));
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
-}
-
-#[test]
-fn the_document_on_disk_is_the_documented_shape() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Rewrite the auth layer");
-    let raw = std::fs::read_to_string(entry_file(&dir, &r#ref)).unwrap();
-    assert!(raw.ends_with("}\n"), "a file ends with a newline: {raw:?}");
-    // Read the order from the text: a parsed map sorts its keys.
-    let keys: Vec<&str> = raw
-        .lines()
-        .filter_map(|line| line.strip_prefix("  \""))
-        .filter_map(|line| line.split('"').next())
-        .collect();
-    assert_eq!(
-        keys,
-        vec![
-            "ref",
-            "title",
-            "state",
-            "labels",
-            "created",
-            "updated",
-            "done",
-            "blocked_by",
-            "log"
-        ],
-        "key order is part of the format"
-    );
-    // A task created with only a title needs no placeholder description.
-    for gone in ["status", "acceptance", "priority", "project", "description"] {
-        assert!(!raw.contains(&format!("\"{gone}\"")), "{gone} in {raw}");
-    }
-    assert_eq!(
-        entry_file(&dir, &r#ref)
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        format!("{ref}-rewrite-the-auth-layer.json", ref = r#ref)
-    );
-}
-
-#[test]
-fn adding_an_entry_takes_everything_in_one_call() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Alpha");
-    let other = ok_in(
-        &dir,
-        &["add", "Beta", "-q", "-l", "backend,api", "-b", &r#ref],
-    )
-    .trim()
-    .to_owned();
-    assert!(r#ref != other);
-
-    let entry = read_entry(&dir, &other);
-    assert_eq!(entry["labels"], serde_json::json!(["api", "backend"]));
-    assert_eq!(entry["blocked_by"], serde_json::json!([r#ref]));
-    assert!(!ok_in(&dir, &["ready"]).contains(&other), "it is blocked");
-}
-
-#[test]
-fn blocking_gates_readiness_and_unblocking_restores_it() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let b = add(&dir, "Beta");
-    ok_in(&dir, &["block", &b, &a]);
-
-    assert!(ok_in(&dir, &["ls"]).contains("[blocked]"));
-    assert_eq!(payload(&dir, &["ready"]).as_array().unwrap().len(), 1);
-    assert_eq!(
-        payload(&dir, &["ls", "--blocked"])
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-
-    // Finishing the blocker is enough: readiness follows state, not deletion.
-    ok_in(&dir, &["done", &a]);
-    let ready = payload(&dir, &["ready"]);
-    assert_eq!(ready.as_array().unwrap().len(), 1);
-    assert_eq!(ready[0]["ref"], serde_json::json!(b));
-    assert!(!ok_in(&dir, &["ls"]).contains("[blocked]"));
-
-    // Reopening the blocker blocks it again.
-    ok_in(&dir, &["open", &a]);
-    assert!(ok_in(&dir, &["ls"]).contains("[blocked]"));
-    ok_in(&dir, &["unblock", &b, &a]);
-    assert!(!ok_in(&dir, &["ls"]).contains("[blocked]"));
-}
-
-#[test]
-fn a_blocking_loop_is_refused_with_the_loop_in_the_message() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let b = add(&dir, "Beta");
-    ok_in(&dir, &["block", &b, &a]);
-
-    let out = run_in(&dir, &["block", &a, &b]);
-    assert!(!out.status.success());
-    let text = stderr(&out);
-    assert!(text.contains("loop"), "{text}");
-    assert!(text.contains("->"), "the loop is spelled out: {text}");
-    // Nothing was written.
-    assert_eq!(read_entry(&dir, &a)["blocked_by"], serde_json::json!([]));
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
-}
-
-#[test]
-fn editing_many_fields_happens_in_one_write() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Alpha");
-    let before = read_entry(&dir, &r#ref);
-
-    ok_in(
-        &dir,
-        &[
-            "edit",
-            &r#ref,
-            "--title",
-            "Alpha, revised",
-            "--add-label",
-            "backend",
-            "-n",
-            "picked it up",
-        ],
-    );
-    let after = read_entry(&dir, &r#ref);
-    assert_eq!(after["title"], "Alpha, revised");
-    assert_eq!(after["labels"], serde_json::json!(["backend"]));
-    assert_eq!(after["log"][0]["msg"], "picked it up");
-    assert_eq!(after["created"], before["created"], "created never moves");
-    // The file does not move on a title change: the ref is the identity.
-    assert_eq!(
-        entry_file(&dir, &r#ref)
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        format!("{ref}-alpha.json", ref = r#ref)
-    );
-    assert_eq!(read_entry(&dir, &r#ref)["created"], before["created"]);
-}
-
-#[test]
-fn labels_change_by_delta_and_only_by_delta() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Alpha");
-    ok_in(&dir, &["label", &r#ref, "+backend", "+api"]);
-    assert_eq!(
-        read_entry(&dir, &r#ref)["labels"],
-        serde_json::json!(["api", "backend"])
-    );
-    ok_in(&dir, &["label", &r#ref, "-backend"]);
-    assert_eq!(
-        read_entry(&dir, &r#ref)["labels"],
-        serde_json::json!(["api"])
-    );
-
-    // A bare label would silently replace someone else's set, so it is refused
-    // and the message says how to replace on purpose.
-    let out = run_in(&dir, &["label", &r#ref, "ops"]);
-    assert!(!out.status.success());
-    let text = stderr(&out);
-    assert!(text.contains("delta"), "{text}");
-    assert!(text.contains("edit --label"), "{text}");
-    assert_eq!(
-        failure_code(&dir, &["label", &r#ref, "ops"]),
-        "invalid_input"
-    );
-    // Replacing is still possible, deliberately, in one write.
-    ok_in(&dir, &["edit", &r#ref, "-l", "ops"]);
-    assert_eq!(
-        read_entry(&dir, &r#ref)["labels"],
-        serde_json::json!(["ops"])
-    );
-}
-
-#[test]
-fn resolving_by_title_works_and_ambiguity_is_an_error() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Rewrite the auth layer");
-    let b = add(&dir, "Parse the auth header");
-
-    assert_eq!(
-        ok_in(&dir, &["show", "Rewrite"]).trim().lines().next(),
-        Some(format!("{a}  Rewrite the auth layer").as_str())
-    );
-    assert_eq!(
-        failure_code(&dir, &["show", "auth"]),
-        "ambiguous",
-        "two matches is an error, not a guess"
-    );
-    assert_eq!(
-        failure_code(&dir, &["show", "nothing like it"]),
-        "not_found"
-    );
-    assert!(ok_in(&dir, &["show", &b]).contains("Parse the auth header"));
-}
-
-#[test]
-fn path_names_the_store_it_resolved() {
-    let (_tmp, dir) = store();
-    add(&dir, "Alpha");
-    let text = ok_in(&dir, &["path"]);
-    assert!(text.contains(".tasks"), "{text}");
-    let data = payload(&dir, &["path"]);
-    assert_eq!(data["exists"], serde_json::json!(true));
-    assert_eq!(data["found"], serde_json::json!("discovered"));
-}
-
-// --- Format gate -----------------------------------------------------------
-
-#[test]
-fn an_older_store_is_refused_with_the_reason_and_the_remedy() {
-    let (_tmp, dir) = store();
-    // A legacy store is one without our own store file; drop it and the entries.
-    std::fs::remove_file(dir.join(".tasks/.tk.json")).unwrap();
-
-    // A v1 layout: store.json plus records/.
-    std::fs::create_dir_all(dir.join(".tasks/records")).unwrap();
-    std::fs::write(dir.join(".tasks/store.json"), r#"{"format":2}"#).unwrap();
-    let out = run_in(&dir, &["ls"]);
-    assert!(!out.status.success());
-    let text = stderr(&out);
-    assert!(text.contains("v1"), "{text}");
-    assert!(text.contains("migrate_to_v3.py"), "{text}");
-    assert_eq!(failure_code(&dir, &["ls"]), "not_a_store");
-    // `check` refuses it too, so it is safe as a pre-write guard.
-    assert!(!run_in(&dir, &["check"]).status.success());
-    assert_eq!(failure_code(&dir, &["check"]), "not_a_store");
-
-    // A v0 layout: config.json.
-    std::fs::remove_file(dir.join(".tasks/store.json")).unwrap();
-    std::fs::remove_dir_all(dir.join(".tasks/records")).unwrap();
-    std::fs::write(dir.join(".tasks/config.json"), "{}").unwrap();
-    let out = run_in(&dir, &["ls"]);
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("v0"), "{}", stderr(&out));
-
-    // A format number this binary does not write.
-    std::fs::remove_file(dir.join(".tasks/config.json")).unwrap();
-    std::fs::write(dir.join(".tasks/.tk.json"), r#"{"format":9}"#).unwrap();
-    assert!(stderr(&run_in(&dir, &["ls"])).contains("format 9"));
-}
-
-#[test]
-fn a_store_selected_explicitly_must_exist() {
+fn store() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("nowhere/.tasks");
-    let out = Command::new(env!("CARGO_BIN_EXE_tk"))
-        .args(["--tasks-dir", &missing.display().to_string(), "ls"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let text = stderr(&out);
-    assert!(text.contains("will not create"), "{text}");
+    run(dir.path(), &["init"]);
+    dir
 }
-
-// --- Error codes and revisions --------------------------------------------
-
-#[test]
-fn error_codes_are_stable_and_machine_readable() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Alpha");
-
-    // A stale revision: the only defense against a whole-file clobber.
-    let rev = payload(&dir, &["show", &r#ref])["rev"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    ok_in(&dir, &["note", &r#ref, "something happened"]);
-    assert_eq!(
-        failure_code(&dir, &["note", &r#ref, "again", "--if-rev", &rev]),
-        "stale_revision"
-    );
-    // The current revision is accepted.
-    let rev = payload(&dir, &["show", &r#ref])["rev"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    ok_in(&dir, &["note", &r#ref, "and again", "--if-rev", &rev]);
-
-    assert_eq!(failure_code(&dir, &["show", "nope"]), "not_found");
-    assert_eq!(failure_code(&dir, &["edit", &r#ref]), "invalid_input");
-    assert_eq!(
-        failure_code(&dir, &["label", &r#ref, "bare"]),
-        "invalid_input"
-    );
-    assert_eq!(failure_code(&dir, &["note", &r#ref, "  "]), "invalid_input");
+fn show(dir: &Path, id: &str) -> Value {
+    serde_json::from_str(&run(dir, &["-j", "show", id])).unwrap()
 }
-
-#[test]
-fn check_reports_findings_and_exits_nonzero() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let _ = add(&dir, "Beta");
-
-    // Break the store by hand: a dangling blocker, a self-block, a stray file.
-    let mut entry = read_entry(&dir, &a);
-    entry["blocked_by"] = serde_json::json!(["zzzz", a]);
-    std::fs::write(
-        entry_file(&dir, &a),
-        serde_json::to_string_pretty(&entry).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(dir.join(".tasks/stray.json"), "{}").unwrap();
-
-    let out = run_in(&dir, &["check"]);
-    assert!(!out.status.success());
-    let text = stderr(&out);
-    for expected in ["zzzz", "blocks itself", "stray.json"] {
-        assert!(text.contains(expected), "{expected} missing from:\n{text}");
-    }
-    // The same findings travel in the failure's envelope.
-    assert_eq!(failure_code(&dir, &["check"]), "check_failed");
-    let out = run_in(&dir, &["-j", "check"]);
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    let findings = envelope["data"]["findings"].as_array().unwrap();
-    assert!(
-        findings
-            .iter()
-            .any(|f| f.as_str().unwrap_or_default().contains("zzzz")),
-        "{envelope}"
-    );
-    assert_eq!(envelope["data"]["clean"], serde_json::json!(false));
-}
-
-/// A store may hold documents the user put there; only files tk did not write
-/// are debris. Real stores do contain directories (long-form reports attached to
-/// a task), and `check` must not call those corruption.
-#[test]
-fn check_tolerates_a_directory_beside_the_entries() {
-    let (_tmp, dir) = store();
-    add(&dir, "Alpha");
-    std::fs::create_dir_all(dir.join(".tasks/reports")).unwrap();
-    std::fs::write(dir.join(".tasks/reports/alpha-notes.md"), "# notes").unwrap();
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
-
-    // A file that is not an entry is still reported.
-    std::fs::write(dir.join(".tasks/.tmp.1234-abcd"), "{").unwrap();
-    assert!(!run_in(&dir, &["check"]).status.success());
-}
-
-#[test]
-fn a_broken_entry_is_reported_by_a_read_too() {
-    let (_tmp, dir) = store();
-    add(&dir, "Alpha");
-    std::fs::write(dir.join(".tasks/9zzz-broken.json"), "{not json").unwrap();
-
-    // The human path must not quietly show only the healthy entries.
-    let out = run_in(&dir, &["ls"]);
-    assert!(
-        stderr(&out).contains("9zzz-broken.json"),
-        "a read reports what it could not read: {}",
-        stderr(&out)
-    );
-    assert!(out.status.success(), "but the read itself succeeded");
-    assert!(
-        stdout(&out).contains("Alpha"),
-        "and still lists the healthy ones"
-    );
-    // The envelope carries the same issue for a machine.
-    let envelope = run_in(&dir, &["-j", "ls"]);
-    let envelope: serde_json::Value = serde_json::from_str(&stdout(&envelope)).unwrap();
-    assert!(
-        envelope["issues"][0]
-            .as_str()
-            .unwrap_or_default()
-            .contains("9zzz-broken.json"),
-        "{envelope}"
-    );
-}
-
-#[test]
-fn a_human_reader_gets_sentences_and_a_machine_gets_a_code() {
-    let (_tmp, dir) = store();
-    let out = run_in(&dir, &["show", "nope"]);
-    assert!(!out.status.success());
-    let text = stderr(&out);
-    assert!(text.contains("no entry matches"), "{text}");
-    // The machine kind does not lead the human message.
-    assert!(!text.contains("not_found"), "{text}");
-}
-
-// --- Keys tk does not know ------------------------------------------------
-
-#[test]
-fn a_hand_added_field_survives_a_tk_write() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Alpha");
-    let path = entry_file(&dir, &r#ref);
-    let mut entry: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    entry["assignee"] = serde_json::json!("nick");
-    std::fs::write(&path, serde_json::to_string_pretty(&entry).unwrap()).unwrap();
-
-    ok_in(&dir, &["note", &r#ref, "picked up"]);
-    let after: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(after["assignee"], serde_json::json!("nick"));
-    assert_eq!(after["log"][0]["msg"], "picked up");
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
-}
-
-#[test]
-fn invalid_blockers_never_commit_partial_changes() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let b = add(&dir, "Beta");
-    let before = payload(&dir, &["ls", "-a"]);
-    for args in [
-        vec!["add", "Ghost", "-l", "test", "-b", &a, "-b", "missing"],
-        vec!["block", &b, &a, "missing"],
-        vec!["edit", &b, "-d", "changed", "--add-block", "missing"],
-    ] {
-        assert!(!run_in(&dir, &args).status.success());
-        assert_eq!(payload(&dir, &["ls", "-a"]), before);
-    }
-    ok_in(&dir, &["block", &b, &a]);
-    let before = read_entry(&dir, &b);
-    assert!(
-        !run_in(&dir, &["unblock", &b, &a, "missing"])
-            .status
-            .success()
-    );
-    assert_eq!(read_entry(&dir, &b), before);
-}
-
-#[test]
-fn description_and_outcome_survive_as_distinct_fields() {
-    let (_tmp, dir) = store();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tk"))
-        .current_dir(&dir)
-        .args(["add", "Alpha", "-d", "-", "-q"])
+fn pipe(dir: &Path, args: &[&str], text: &str) -> String {
+    let mut child = tk(dir)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let text = "Preserve sessions.\n\n  Test expiry.\n";
     child
         .stdin
         .take()
         .unwrap()
         .write_all(text.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let id = stdout(&out).trim().to_owned();
-    assert_eq!(read_entry(&dir, &id)["description"], text);
-    assert!(ok_in(&dir, &["show", &id]).contains(text.trim_end()));
-    assert!(ok_in(&dir, &["ls", "-q", "EXPIRY"]).contains(&id));
-    ok_in(&dir, &["edit", &id, "-d", "Revised"]);
-    ok_in(&dir, &["done", &id, "Verified"]);
-    let entry = read_entry(&dir, &id);
-    assert_eq!(entry["description"], "Revised");
-    assert_eq!(entry["state"], "done");
-    assert_eq!(entry["log"][0]["msg"], "Verified");
-    ok_in(&dir, &["edit", &id, "-d", ""]);
-    assert!(read_entry(&dir, &id).get("description").is_none());
+    success(child.wait_with_output().unwrap())
 }
 
 #[test]
-fn a_multi_field_edit_checks_the_final_graph_and_preserves_the_original_on_error() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let b = add(&dir, "Beta");
-    let c = add(&dir, "Gamma");
-    ok_in(&dir, &["block", &b, &a]);
-    let before = read_entry(&dir, &a);
-    assert_eq!(
-        failure_code(
-            &dir,
-            &["edit", &a, "-d", "unsafe", "-b", &c, "--add-block", &b]
-        ),
-        "invalid_input"
+fn capture_resume_and_close() {
+    let tmp = store();
+    let d = tmp.path();
+    assert_eq!(run(d, &["-j"]), "[]");
+    let id = pipe(
+        d,
+        &["add", "Ship", "-d", "-", "-l", "api,ui,api"],
+        "Requirements:\n  Retry\n",
     );
-    assert_eq!(read_entry(&dir, &a), before);
-    ok_in(
-        &dir,
+    assert_eq!(id.len(), 4);
+    assert_eq!(run(d, &[]), format!("{id}  Ship  [api, ui]"));
+    assert_eq!(run(d, &["ls", "RETRY", "-l", "ui"]), run(d, &[]));
+    assert!(run(d, &["ls", "-l", "u"]).is_empty());
+    pipe(d, &["note", &id, "-"], "Investigated\nTimeout");
+    assert!(run(d, &["ls", "timeout"]).contains(&id));
+    let rows: Value = serde_json::from_str(&run(d, &["ls", "-j"])).unwrap();
+    assert_eq!(rows[0]["ref"], id);
+    assert!(rows[0].get("log").is_none() && rows[0].get("description").is_none());
+    run(d, &["done", &id, "Verified"]);
+    assert!(run(d, &[]).is_empty());
+    assert!(run(d, &["ls", "-a"]).contains("done"));
+    let task = show(d, &id);
+    assert_eq!(task["description"], "Requirements:\n  Retry");
+    assert_eq!(task["log"][1]["msg"], "Verified");
+    fail(d, &["drop", &id, "wrong"]);
+    assert_eq!(task, show(d, &id));
+    run(d, &["reopen", &id]);
+    assert!(show(d, &id)["done"].is_null());
+    run(d, &["drop", &id, "Superseded"]);
+    assert_eq!(show(d, &id)["state"], "dropped");
+}
+
+#[test]
+fn exact_refs_only_and_guarded_replacements() {
+    let tmp = store();
+    let d = tmp.path();
+    let id = run(d, &["add", "First"]);
+    let task = show(d, &id);
+    let stamp = task["updated"].as_str().unwrap();
+    for arg in ["First", "Fir", &id[..3], "", "../a"] {
+        fail(d, &["done", arg]);
+    }
+    fail(d, &["edit", &id]);
+    fail(d, &["note", &id, "  "]);
+    fail(d, &["edit", &id, "-t", "bad\nrow"]);
+    assert_eq!(show(d, &id), task);
+    run(
+        d,
         &[
             "edit",
-            &a,
+            &id,
+            "-t",
+            "Next",
             "-d",
-            "safe",
-            "-b",
-            &b,
-            "--add-block",
-            &c,
-            "--remove-block",
-            &b,
+            "abc",
+            "-l",
+            "a,b",
+            "--if-updated",
+            stamp,
         ],
     );
-    let after = read_entry(&dir, &a);
-    assert_eq!(after["blocked_by"], serde_json::json!([c]));
-    assert_eq!(after["description"], "safe");
-
-    std::fs::remove_file(entry_file(&dir, &c)).unwrap();
-    assert!(!ok_in(&dir, &["ready"]).contains(&a));
-    ok_in(&dir, &["unblock", &a, &c]);
-    assert!(ok_in(&dir, &["ready"]).contains(&a));
+    assert!(fail(d, &["edit", &id, "-t", "lost", "--if-updated", stamp]).contains("changed"));
+    run(d, &["edit", &id, "-d", "", "-l", ""]);
+    let updated = show(d, &id);
+    assert_eq!(updated["title"], "Next");
+    assert_eq!(updated["labels"], json!([]));
+    assert!(updated.get("description").is_none());
 }
 
 #[test]
-fn dropping_a_prerequisite_does_not_satisfy_it() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let b = add(&dir, "Beta");
-    ok_in(&dir, &["block", &b, &a]);
-    ok_in(&dir, &["drop", &a, "No longer needed"]);
-    assert_eq!(read_entry(&dir, &a)["log"][0]["msg"], "No longer needed");
-    assert!(!ok_in(&dir, &["ready"]).contains(&b));
-    ok_in(&dir, &["unblock", &b, &a]);
-    assert!(ok_in(&dir, &["ready"]).contains(&b));
+fn prerequisites_are_validated_before_writing() {
+    let tmp = store();
+    let d = tmp.path();
+    fail(d, &["add", "Partial", "--after", "missing"]);
+    assert!(run(d, &[]).is_empty());
+    let a = run(d, &["add", "A"]);
+    let b = run(d, &["add", "B", "--after", &a]);
+    let c = run(d, &["add", "C", "--after", &format!("{a},{b}")]);
+    let before = show(d, &a);
+    for dep in [&a, &c, &format!("{c},bad")] {
+        fail(d, &["edit", &a, "-t", "oops", "--after", dep]);
+    }
+    assert_eq!(before, show(d, &a));
+    run(d, &["drop", &a]);
+    assert!(run(d, &["ls", "--ready"]).is_empty());
+    run(d, &["reopen", &a]);
+    run(d, &["done", &a]);
+    assert_eq!(run(d, &["ls", "-r"]), format!("{b}  B"));
+    let other = run(d, &["add", "Also waiting", "--after", &b]);
+    fs::remove_file(d.join(format!(".tasks/{b}.json"))).unwrap();
+    assert!(fail(d, &["check"]).contains(&b));
+    assert!(run(d, &["ls", "-r"]).is_empty());
+    assert!(run(d, &["show", &c]).contains("missing"));
+    run(d, &["edit", &c, "--after", ""]);
+    fail(d, &["check"]);
+    run(d, &["edit", &other, "--after", ""]);
+    run(d, &["check"]);
 }
 
-// --- Concurrency ----------------------------------------------------------
-
-/// The lock is held by the test itself, not by a command: a mutation is a
-/// read-modify-write of a whole document, so a writer must wait for it, while a
-/// reader must not.
-///
-/// The lock is released from a second thread. Releasing it on this thread would
-/// deadlock: this thread waits for the writer, and the writer waits for the lock.
 #[test]
-fn a_held_lock_makes_a_writer_wait_but_not_a_reader() {
-    let (_tmp, dir) = store();
-    let lock = File::options()
+fn store_discovery_stops_at_git_and_refuses_foreign_data() {
+    let tmp = store();
+    let d = tmp.path();
+    let sub = d.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let id = run(&sub, &["add", "parent"]);
+    assert!(run(d, &[]).contains(&id));
+    fs::write(sub.join(".git"), "gitdir: elsewhere").unwrap();
+    fail(&sub, &[]);
+    fail(d, &["-C", "sub", "add", "wrong store"]);
+    let store = sub.join(".tasks");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join("config.json"), "{}").unwrap();
+    fail(&sub, &["init"]);
+    fail(&sub, &["add", "bad"]);
+    assert!(!store.join(".tk.json").exists());
+    fs::write(store.join(".tk.json"), r#"{"format":99}"#).unwrap();
+    fail(&sub, &["init"]);
+    fail(&sub, &["ls"]);
+}
+
+#[test]
+fn malformed_or_duplicate_files_never_produce_a_partial_queue() {
+    let tmp = store();
+    let d = tmp.path();
+    let id = run(d, &["add", "A"]);
+    let path = d.join(format!(".tasks/{id}.json"));
+    let other = d.join(format!(".tasks/{id}-copy.json"));
+    fs::copy(&path, &other).unwrap();
+    assert!(fail(d, &["-j"]).contains("duplicate"));
+    fail(d, &["note", &id, "bad"]);
+    fs::write(&other, "{").unwrap();
+    fail(d, &["check"]);
+    fail(d, &["ls"]);
+    fs::remove_file(other).unwrap();
+    let mut task = show(d, &id);
+    task["extra"] = json!({"x":1});
+    fs::write(path, task.to_string()).unwrap();
+    run(d, &["note", &id, "ok"]);
+    assert_eq!(show(d, &id)["extra"], task["extra"]);
+}
+
+#[test]
+fn concurrent_creates_and_notes() {
+    let tmp = store();
+    let d = tmp.path();
+    let launch = |args: &[&str]| tk(d).args(args).stdout(Stdio::piped()).spawn().unwrap();
+    let children: Vec<_> = (0..8).map(|_| launch(&["add", "Same title"])).collect();
+    let mut ids: Vec<_> = children
+        .into_iter()
+        .map(|c| success(c.wait_with_output().unwrap()))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 8);
+    let children: Vec<_> = ids
+        .iter()
+        .map(|id| launch(&["note", &ids[0], id]))
+        .collect();
+    for child in children {
+        success(child.wait_with_output().unwrap());
+    }
+    let task = show(d, &ids[0]);
+    let mut notes: Vec<_> = task["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["msg"].as_str().unwrap())
+        .collect();
+    notes.sort();
+    assert_eq!(notes, ids);
+}
+
+#[test]
+fn concurrent_opposite_dependencies_cannot_form_a_cycle() {
+    let tmp = store();
+    let d = tmp.path();
+    let a = run(d, &["add", "A"]);
+    let b = run(d, &["add", "B"]);
+    let children = [(&a, &b), (&b, &a)].map(|(x, y)| {
+        tk(d)
+            .args(["edit", x, "--after", y])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    });
+    assert_eq!(
+        children
+            .map(|mut child| child.wait().unwrap().success())
+            .iter()
+            .filter(|&&ok| ok)
+            .count(),
+        1
+    );
+    run(d, &["check"]);
+}
+
+#[test]
+fn a_held_lock_blocks_writes_not_reads() {
+    let tmp = store();
+    let d = tmp.path();
+    let lock = fs::File::options()
         .read(true)
         .write(true)
-        .open(dir.join(".tasks/.lock"))
-        .expect("open the lock file");
-    lock.lock().expect("take the store lock");
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(800));
-        let _ = lock.unlock();
-    });
-
-    // A read does not take the lock, so it is fast.
-    let started = Instant::now();
-    assert!(ok_in(&dir, &["ls"]).contains("no entries"));
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "reads do not wait for the lock (took {:?})",
-        started.elapsed()
-    );
-
-    // A write waits for it, and then succeeds.
-    let started = Instant::now();
-    let r#ref = add(&dir, "Waited for the lock");
-    let waited = started.elapsed();
-    release.join().expect("release thread");
-    assert!(
-        waited >= Duration::from_millis(400),
-        "the write waited ({waited:?})"
-    );
-    assert_eq!(read_entry(&dir, &r#ref)["title"], "Waited for the lock");
-}
-
-/// Eight processes appending to one entry: with whole-file writes and a lock,
-/// every append must survive. Without the lock this loses updates.
-#[test]
-fn concurrent_log_appends_are_not_lost() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Contended");
-
-    let children: Vec<_> = (0..8)
-        .map(|n| {
-            let dir = dir.clone();
-            let r#ref = r#ref.clone();
-            std::thread::spawn(move || run_in(&dir, &["note", &r#ref, &format!("writer {n}")]))
-        })
-        .collect();
-    for child in children {
-        let out = child.join().expect("thread");
-        assert!(out.status.success(), "{}", stderr(&out));
-    }
-
-    let entry = read_entry(&dir, &r#ref);
-    let logs = entry["log"].as_array().expect("a log");
-    assert_eq!(logs.len(), 8, "every append survived: {logs:?}");
-    let mut messages: Vec<&str> = logs.iter().filter_map(|l| l["msg"].as_str()).collect();
-    messages.sort_unstable();
-    assert_eq!(
-        messages,
-        (0..8).map(|n| format!("writer {n}")).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
-}
-
-/// Concurrent opposite blocks: one must win, and the store must not end up in a
-/// loop. Whichever order the lock grants, the loser is refused.
-#[test]
-fn concurrent_opposite_blocks_never_create_a_loop() {
-    let (_tmp, dir) = store();
-    let a = add(&dir, "Alpha");
-    let b = add(&dir, "Beta");
-
-    let spawn = |from: String, blocker: String| {
-        let dir = dir.clone();
-        std::thread::spawn(move || run_in(&dir, &["block", &from, &blocker]))
-    };
-    let first = spawn(b.clone(), a.clone());
-    let second = spawn(a.clone(), b.clone());
-    let results = [first.join().unwrap(), second.join().unwrap()];
-
-    assert_eq!(
-        results.iter().filter(|out| out.status.success()).count(),
-        1,
-        "exactly one of the two directions is accepted"
-    );
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
-}
-
-/// Concurrent label deltas: `+x` and `-y` are read-modify-write, so the lock is
-/// what keeps them all.
-#[test]
-fn concurrent_label_deltas_are_not_lost() {
-    let (_tmp, dir) = store();
-    let r#ref = add(&dir, "Contended");
-    ok_in(&dir, &["edit", &r#ref, "-l", "base"]);
-
-    let children: Vec<_> = (0..8)
-        .map(|n| {
-            let dir = dir.clone();
-            let r#ref = r#ref.clone();
-            std::thread::spawn(move || run_in(&dir, &["label", &r#ref, &format!("+tag{n}")]))
-        })
-        .collect();
-    for child in children {
-        let out = child.join().expect("thread");
-        assert!(out.status.success(), "{}", stderr(&out));
-    }
-
-    let entry = read_entry(&dir, &r#ref);
-    let labels = entry["labels"].as_array().expect("labels");
-    assert_eq!(labels.len(), 9, "base plus eight deltas: {labels:?}");
-    for n in 0..8 {
-        assert!(
-            labels.contains(&serde_json::json!(format!("tag{n}"))),
-            "{labels:?}"
-        );
-    }
-}
-
-/// Eight processes creating entries at once: every ref is unique, and every
-/// entry survives.
-#[test]
-fn concurrent_creates_allocate_unique_refs() {
-    let (_tmp, dir) = store();
-    let children: Vec<_> = (0..8)
-        .map(|n| {
-            let dir = dir.clone();
-            std::thread::spawn(move || ok_in(&dir, &["add", &format!("Entry {n}"), "-q"]))
-        })
-        .collect();
-    let refs: Vec<String> = children
-        .into_iter()
-        .map(|child| child.join().expect("thread").trim().to_owned())
-        .collect();
-
-    let mut unique = refs.clone();
-    unique.sort();
-    unique.dedup();
-    assert_eq!(unique.len(), 8, "refs are unique: {refs:?}");
-    assert_eq!(payload(&dir, &["ls"]).as_array().unwrap().len(), 8);
-    assert_eq!(
-        ok_in(&dir, &["check"]).trim(),
-        "ok: the store is consistent"
-    );
+        .open(d.join(".tasks/.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut writer = tk(d)
+        .args(["add", "Later"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(writer.try_wait().unwrap().is_none());
+    assert!(run(d, &[]).is_empty());
+    drop(lock);
+    success(writer.wait_with_output().unwrap());
+    assert!(run(d, &[]).contains("Later"));
 }

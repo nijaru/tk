@@ -1,0 +1,189 @@
+---
+source: src/cli.rs
+expression: "usage::test::help_tree(Cli::spec(), usage::test::Page::Long)"
+---
+=== tk ===
+tk 0.2.0
+Track work in .tasks/. Run tk alone to see open tasks, most recently updated
+first.
+
+Usage: tk [-j --json] [-C --dir <DIR>] <SUBCOMMAND>
+
+Commands:
+  add     Create a task and print its ref
+  check   Validate the store and its prerequisites
+  done    Complete a task with an optional outcome
+  drop    Abandon a task with an optional reason
+  edit    Replace only the specified fields
+  init    Create a store here
+  ls      Search titles, descriptions, labels and notes
+  note    Append a progress note
+  reopen  Return a closed task to the open list
+  show    Read a task and its history
+  help    Print this message or the help of the given subcommand(s)
+
+Flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory
+  -h, --help       Print help
+  -V, --version    Print version
+
+=== tk init ===
+Create a store here
+
+Usage: tk init
+
+Flags:
+  -h, --help       Print help
+
+Global flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory
+
+=== tk add ===
+Create a task and print its ref
+
+Usage: tk add [FLAGS] <TITLE>
+
+Arguments:
+  <TITLE>  A single line of text
+
+Flags:
+  -d, --description <DESCRIPTION>  Description, or - for stdin
+  -l, --labels <LABELS>           Comma-separated labels
+      --after <AFTER>             Comma-separated prerequisite refs
+  -h, --help                      Print help
+
+Global flags:
+  -j, --json                      Print compact JSON instead of text
+  -C, --dir <DIR>                 Run from this directory
+
+=== tk ls ===
+Search titles, descriptions, labels and notes
+
+Usage: tk ls [FLAGS] [QUERY]
+
+Arguments:
+  [QUERY]  Case-insensitive substring or ref
+
+Flags:
+  -a, --all            Include completed and dropped tasks
+  -r, --ready          Only open tasks whose prerequisites are done
+  -l, --label <LABEL>  Require this exact label
+  -h, --help           Print help
+
+Global flags:
+  -j, --json           Print compact JSON instead of text
+  -C, --dir <DIR>      Run from this directory
+
+=== tk show ===
+Read a task and its history
+
+Usage: tk show <REF>
+
+Arguments:
+  <REF>  Exact task ref
+
+Flags:
+  -h, --help       Print help
+
+Global flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory
+
+=== tk edit ===
+Replace only the specified fields
+
+Usage: tk edit [FLAGS] <REF>
+
+Arguments:
+  <REF>  Exact task ref
+
+Flags:
+  -t, --title <TITLE>             New title
+  -d, --description <DESCRIPTION>  Description, - for stdin, or empty to clear
+  -l, --labels <LABELS>           Comma-separated labels, or empty to clear
+      --after <AFTER>             Comma-separated prerequisite refs, or empty to
+                                  clear
+      --if-updated <IF_UPDATED>   Only edit if updated still matches this
+                                  timestamp
+  -h, --help                      Print help
+
+Global flags:
+  -j, --json                      Print compact JSON instead of text
+  -C, --dir <DIR>                 Run from this directory
+
+=== tk note ===
+Append a progress note
+
+Usage: tk note <REF> <MESSAGE>
+
+Arguments:
+  <REF>      Exact task ref
+  <MESSAGE>  Note text, or - for stdin
+
+Flags:
+  -h, --help       Print help
+
+Global flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory
+
+=== tk done ===
+Complete a task with an optional outcome
+
+Usage: tk done <REF> [MESSAGE]
+
+Arguments:
+  <REF>      Exact task ref
+  [MESSAGE]  Outcome, or - for stdin
+
+Flags:
+  -h, --help       Print help
+
+Global flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory
+
+=== tk drop ===
+Abandon a task with an optional reason
+
+Usage: tk drop <REF> [MESSAGE]
+
+Arguments:
+  <REF>      Exact task ref
+  [MESSAGE]  Outcome, or - for stdin
+
+Flags:
+  -h, --help       Print help
+
+Global flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory
+
+=== tk reopen ===
+Return a closed task to the open list
+
+Usage: tk reopen <REF>
+
+Arguments:
+  <REF>  Exact task ref
+
+Flags:
+  -h, --help       Print help
+
+Global flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory
+
+=== tk check ===
+Validate the store and its prerequisites
+
+Usage: tk check
+
+Flags:
+  -h, --help       Print help
+
+Global flags:
+  -j, --json       Print compact JSON instead of text
+  -C, --dir <DIR>  Run from this directory

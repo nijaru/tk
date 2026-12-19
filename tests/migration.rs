@@ -27,7 +27,7 @@ fn migrate(store: &Path, args: &[&str]) -> Output {
 
 fn tk(store: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tk"))
-        .args(["--tasks-dir", &store.display().to_string()])
+        .env("TK_TASKS_DIR", store)
         .args(args)
         .output()
         .expect("run tk")
@@ -44,18 +44,13 @@ fn summary(out: &Output) -> String {
 /// Read the entry whose title matches, as the store's own reader sees it.
 fn entry_with_title(store: &Path, title: &str) -> serde_json::Value {
     let out = tk(store, &["-j", "ls", "-a"]);
-    let envelope: serde_json::Value =
-        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).expect("envelope");
-    envelope["data"]
-        .as_array()
-        .expect("entries")
-        .iter()
-        .find(|entry| entry["title"] == title)
-        .unwrap_or_else(|| panic!("no entry titled {title:?} in {}", envelope["data"]))
-        .clone()
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let row = rows.iter().find(|entry| entry["title"] == title).unwrap();
+    let out = tk(store, &["show", row["ref"].as_str().unwrap(), "-j"]);
+    serde_json::from_slice(&out.stdout).unwrap()
 }
 
-/// Entry files only: `<ref>-<slug>.json` with a valid tk ref. A v0 or v1 store
+/// Entry files only: `<ref>.json` with a valid tk ref. A v0 or v1 store
 /// has `.json` files of its own, so counting those would hide the difference
 /// between "converted" and "not yet converted".
 fn entry_files(store: &Path) -> Vec<String> {
@@ -65,10 +60,7 @@ fn entry_files(store: &Path) -> Vec<String> {
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|name| {
-            let Some((head, _)) = name
-                .strip_suffix(".json")
-                .and_then(|stem| stem.split_once('-'))
-            else {
+            let Some(head) = name.strip_suffix(".json") else {
                 return false;
             };
             head.len() == 4 && head.chars().all(|c| crockford.contains(c))
@@ -280,9 +272,7 @@ fn a_v0_store_converts_to_the_documented_shape() {
     // A blocker is remapped to the new store's ref for the same entry.
     let parser = entry_with_title(&store, "Write the parser");
     assert_eq!(done["blocked_by"], serde_json::json!([parser["ref"]]));
-    let raw = std::fs::read(store.join("b7c4-write-the-parser.json")).unwrap();
-    let document: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    assert!(document.get("description").is_none());
+    assert!(parser.get("description").is_none());
     assert_eq!(parser["state"], "dropped", "cancelled becomes dropped");
     assert!(
         parser["done"].as_str().is_some(),

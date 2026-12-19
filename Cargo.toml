@@ -8,9 +8,6 @@ repository = "https://github.com/nijaru/tk"
 
 include = ["/src/**", "/tests/**", "/tools/migrate_to_v3.py", "/LICENSE", "/README.md", "/Cargo.lock"]
 
-[lib]
-name = "tk"
-
 [[bin]]
 name = "tk"
 path = "src/main.rs"
@@ -21,16 +18,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["clock"] }
 rand = "0.9"
-thiserror = "2"
-miette = { version = "7", features = ["fancy"] }
-owo-colors = "4"
+anyhow = "1"
+tempfile = "3"
 
 [dev-dependencies]
 usage = { package = "usage-rs", version = "6", features = ["test"] }
 insta = "1"
-tempfile = "3"
-assert_cmd = "2"
-predicates = "3"
 
 [profile.release]
 strip = true

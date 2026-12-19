@@ -1,330 +1,151 @@
-//! The record: one entry, one JSON document, and nothing else.
-//! A description specifies the work; log entries record what happened.
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+};
 
-use std::fmt;
+pub type Tasks = BTreeMap<String, Task>;
+const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
-use serde::{Deserialize, Deserializer, Serialize};
-use thiserror::Error;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
+    #[default]
     Open,
     Done,
     Dropped,
 }
 
 impl State {
-    pub fn parse(value: &str) -> Result<Self, ModelError> {
-        match value.trim().to_lowercase().as_str() {
-            "open" => Ok(Self::Open),
-            "done" => Ok(Self::Done),
-            "dropped" | "closed" | "cancelled" | "canceled" => Ok(Self::Dropped),
-            other => Err(ModelError::BadState(other.to_owned())),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Open => "open",
             Self::Done => "done",
             Self::Dropped => "dropped",
         }
     }
-
-    /// Done or dropped: finished with, one way or another.
-    pub fn is_closed(self) -> bool {
-        !matches!(self, Self::Open)
-    }
 }
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for State {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(d)?;
-        State::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// One log line: what happened, and when it was said.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogEntry {
-    #[serde(default)]
+#[derive(Deserialize, Serialize)]
+pub struct Note {
     pub ts: String,
     pub msg: String,
 }
 
-/// `Vec` that also accepts an explicit `null`, which readers of older files and
-/// hand-edited documents both produce.
-fn null_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
-}
-
-/// One entry, exactly as it appears on disk.
-/// Description is optional so older format-3 documents need no migration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Entry {
-    #[serde(rename = "ref")]
+#[derive(Default, Deserialize, Serialize)]
+pub struct Task {
+    #[serde(skip)]
+    pub path: PathBuf,
     pub r#ref: String,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub state: State,
-    #[serde(default, deserialize_with = "null_vec")]
     pub labels: Vec<String>,
     pub created: String,
     pub updated: String,
-    #[serde(default)]
     pub done: Option<String>,
-    #[serde(default, deserialize_with = "null_vec")]
     pub blocked_by: Vec<String>,
-    /// What was done about it, oldest first. The last entry is the current state
-    /// of play, which is why there is no separate status field to go stale.
-    #[serde(default, deserialize_with = "null_vec")]
-    pub log: Vec<LogEntry>,
-    /// Keys tk does not know. Preserved rather than dropped, so a field a human
-    /// added by hand survives the next write.
+    pub log: Vec<Note>,
     #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
-impl Entry {
-    pub fn new(r#ref: String, title: String, created: String) -> Self {
-        Self {
-            r#ref,
-            title,
-            description: None,
-            state: State::Open,
-            labels: Vec::new(),
-            created: created.clone(),
-            updated: created,
-            done: None,
-            blocked_by: Vec::new(),
-            log: Vec::new(),
-            extra: serde_json::Map::new(),
+impl Task {
+    pub fn new(tasks: &Tasks, title: String, now: &str) -> Result<Self> {
+        for _ in 0..128 {
+            let id: String = rand::random::<[u8; 4]>()
+                .map(|n| ALPHABET[usize::from(n % 32)] as char)
+                .into_iter()
+                .collect();
+            if !tasks.contains_key(&id) && !tasks.values().any(|t| t.blocked_by.contains(&id)) {
+                return Ok(Self {
+                    r#ref: id,
+                    title,
+                    created: now.into(),
+                    ..Self::default()
+                });
+            }
         }
-    }
-}
-
-/// An entry plus what a reader needs to know about its references.
-#[derive(Debug, Clone, Serialize)]
-pub struct EntryView {
-    #[serde(flatten)]
-    pub entry: Entry,
-    /// Content fingerprint of the document as read, for `--if-rev`.
-    pub rev: String,
-    /// Blockers naming no entry in the store. Unresolved counts as blocking,
-    /// never as done.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unresolved_blockers: Vec<String>,
-    /// Only an unambiguous done task satisfies a prerequisite.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blocking: Vec<String>,
-    /// The file this entry lives in.
-    pub file: String,
-}
-
-impl EntryView {
-    /// Waiting: something it names is unfinished. True even for a done entry
-    /// that still names an open blocker, which is why display and filters ask
-    /// [`Self::is_waiting`] instead.
-    pub fn is_blocked(&self) -> bool {
-        !self.blocking.is_empty()
+        bail!("could not allocate a free task ref")
     }
 
-    /// Blocked *and* still to do, which is what a `blocked` marker means: a
-    /// finished entry is not waiting on anything.
-    pub fn is_waiting(&self) -> bool {
-        self.entry.state == State::Open && self.is_blocked()
-    }
-    pub fn is_ready(&self) -> bool {
-        self.entry.state == State::Open && !self.is_blocked()
-    }
-}
-
-/// The store file, `.tk.json`. It carries the layout version and nothing else:
-/// there is nothing to configure, and a settings file that only exists to hold
-/// defaults is a place for defaults to hide.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Config {
-    /// On-disk layout version; this binary reads and writes [`crate::store::FORMAT`].
-    pub format: i64,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            format: crate::store::FORMAT,
-        }
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum ModelError {
-    #[error("invalid state {0:?}: use open, done, or dropped")]
-    BadState(String),
-}
-
-impl miette::Diagnostic for ModelError {
-    fn code(&self) -> Option<Box<dyn fmt::Display + '_>> {
-        Some(Box::new(crate::output::code::INVALID_INPUT))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample() -> Entry {
-        Entry {
-            r#ref: "a7b3".into(),
-            title: "Rewrite the auth layer".into(),
-            description: None,
-            state: State::Open,
-            labels: vec!["backend".into()],
-            created: "2026-01-10T12:00:00Z".into(),
-            updated: "2026-02-01T09:30:00Z".into(),
-            done: None,
-            blocked_by: vec!["b7c4".into()],
-            log: vec![LogEntry {
-                ts: "2026-01-10T09:00:00Z".into(),
-                msg: "Started with the JWT approach.".into(),
-            }],
-            extra: serde_json::Map::new(),
-        }
-    }
-
-    #[test]
-    fn states_parse_including_legacy_names() {
-        assert_eq!(State::parse("open").unwrap(), State::Open);
-        assert_eq!(State::parse("DONE").unwrap(), State::Done);
-        assert_eq!(State::parse("dropped").unwrap(), State::Dropped);
-        // Names from older layouts still read.
-        assert_eq!(State::parse("closed").unwrap(), State::Dropped);
-        assert_eq!(State::parse("cancelled").unwrap(), State::Dropped);
-        assert!(State::parse("active").is_err(), "active is not a state");
-        assert!(State::parse("deferred").is_err());
-        assert!(State::parse("").is_err());
-    }
-
-    #[test]
-    fn the_document_has_one_shape() {
-        let json = serde_json::to_string_pretty(&sample()).unwrap();
-        // Every field a reader may look for is present, even when empty.
-        for key in [
-            "ref",
-            "title",
-            "state",
-            "labels",
-            "created",
-            "updated",
-            "done",
-            "blocked_by",
-            "log",
-        ] {
-            assert!(
-                json.contains(&format!("\"{key}\"")),
-                "{key} missing from {json}"
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.r#ref.len() == 4 && self.r#ref.bytes().all(|b| ALPHABET.contains(&b)),
+            "invalid ref: {}",
+            self.r#ref
+        );
+        ensure!(
+            !self.title.trim().is_empty() && !self.title.contains(char::is_control),
+            "expected a nonempty, single-line title"
+        );
+        ensure!(
+            self.labels
+                .iter()
+                .all(|l| !l.trim().is_empty() && !l.contains(char::is_control)),
+            "invalid label"
+        );
+        ensure!(
+            (self.state == State::Open) == self.done.is_none(),
+            "inconsistent completion date"
+        );
+        for ts in [&self.created, &self.updated]
+            .into_iter()
+            .chain(&self.done)
+            .chain(self.log.iter().map(|n| &n.ts))
+        {
+            ensure!(
+                chrono::DateTime::parse_from_rfc3339(ts).is_ok()
+                    || ts.parse::<chrono::NaiveDate>().is_ok()
+                    || ts.parse::<chrono::NaiveDateTime>().is_ok(),
+                "invalid timestamp: {ts}"
             );
         }
-        // Top-level keys only: nested keys and values sit at a deeper indent.
-        let keys: Vec<&str> = json
-            .lines()
-            .filter_map(|line| line.strip_prefix("  \""))
-            .filter_map(|line| line.split('"').next())
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                "ref",
-                "title",
-                "state",
-                "labels",
-                "created",
-                "updated",
-                "done",
-                "blocked_by",
-                "log"
-            ],
-            "key order is the file's shape"
-        );
-        assert_eq!(serde_json::from_str::<Entry>(&json).unwrap(), sample());
+        Ok(())
     }
 
-    #[test]
-    fn an_entry_with_nothing_optional_still_reads_and_writes() {
-        let minimal = serde_json::json!({
-            "ref": "a7b3",
-            "title": "t",
-            "state": "open",
-            "labels": [],
-            "created": "c",
-            "updated": "u",
-            "done": null,
-            "blocked_by": null,
-            "log": null
-        });
-        let entry: Entry = serde_json::from_value(minimal).unwrap();
-        assert!(entry.blocked_by.is_empty());
-        assert!(entry.log.is_empty());
-        let json = serde_json::to_string(&entry).unwrap();
-        for key in ["status", "acceptance"] {
-            assert!(
-                !json.contains(key),
-                "{key} is not part of the record: {json}"
-            );
+    pub fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || [&self.r#ref, &self.title, &self.description]
+                .into_iter()
+                .chain(&self.labels)
+                .chain(self.log.iter().map(|n| &n.msg))
+                .any(|s| s.to_lowercase().contains(query))
+    }
+
+    pub fn waiting<'a>(&'a self, tasks: &Tasks) -> Vec<&'a str> {
+        self.blocked_by
+            .iter()
+            .filter(|id| !tasks.get(*id).is_some_and(|t| t.state == State::Done))
+            .map(String::as_str)
+            .collect()
+    }
+}
+
+// Enter and leave explicitly: a long chain must not consume the call stack.
+pub fn check_links<'a>(tasks: &'a Tasks, roots: impl IntoIterator<Item = &'a Task>) -> Result<()> {
+    let mut visited = HashSet::new();
+    let mut active = HashSet::new();
+    for root in roots {
+        let mut stack = vec![(root, false)];
+        while let Some((task, leaving)) = stack.pop() {
+            let id = &task.r#ref;
+            if leaving {
+                active.remove(id);
+                visited.insert(id);
+            } else if !visited.contains(id) {
+                ensure!(active.insert(id), "prerequisite cycle through {id}");
+                stack.push((task, true));
+                for dep in &task.blocked_by {
+                    let Some(next) = tasks.get(dep) else {
+                        bail!("{id}: missing prerequisite {dep}")
+                    };
+                    stack.push((next, false));
+                }
+            }
         }
     }
-
-    #[test]
-    fn closed_entries_and_readiness() {
-        assert!(State::Done.is_closed());
-        assert!(State::Dropped.is_closed());
-        assert!(!State::Open.is_closed());
-
-        let view = EntryView {
-            entry: sample(),
-            rev: "abc".into(),
-            unresolved_blockers: vec!["b7c4".into()],
-            blocking: vec!["b7c4".into()],
-            file: "a7b3-rewrite-the-auth-layer.json".into(),
-        };
-        assert!(view.is_blocked());
-        assert!(view.is_waiting());
-        assert!(!view.is_ready(), "a blocked entry is never ready");
-
-        let mut done = view.clone();
-        done.entry.state = State::Done;
-        assert!(done.is_blocked(), "it still names an unfinished blocker");
-        assert!(!done.is_waiting(), "but it is not waiting on anything");
-        assert!(!done.is_ready());
-    }
-
-    #[test]
-    fn unknown_fields_are_preserved_not_dropped() {
-        // A field a human or a newer writer added survives a read/write cycle,
-        // which is what makes reserved fields unnecessary.
-        let raw = serde_json::json!({
-            "ref": "a7b3", "title": "t", "state": "open", "labels": [], "created": "c",
-            "updated": "u", "done": null, "blocked_by": [], "log": [],
-            "assignee": "nick", "future_field": 42
-        });
-        let entry: Entry = serde_json::from_value(raw).unwrap();
-        assert_eq!(entry.r#ref, "a7b3");
-        assert_eq!(
-            entry.extra.get("assignee").and_then(|v| v.as_str()),
-            Some("nick")
-        );
-        let round_tripped = serde_json::to_value(&entry).unwrap();
-        assert_eq!(round_tripped["future_field"], serde_json::json!(42));
-    }
+    Ok(())
 }
