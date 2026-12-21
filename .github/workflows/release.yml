@@ -142,16 +142,6 @@ jobs:
           npm pack ./dist/npm --ignore-scripts --pack-destination dist
           npm install --prefix dist/smoke --offline --ignore-scripts "./dist/nijaru-tk-$VERSION.tgz"
           test "$(dist/smoke/node_modules/.bin/tk --version)" = "tk $VERSION"
-      - name: Prepare Homebrew formula
-        run: |
-          sha() { sha256sum "dist/archives/$1" | cut -d' ' -f1; }
-          SHA_DA=$(sha tk_darwin_arm64.tar.gz)
-          SHA_DX=$(sha tk_darwin_amd64.tar.gz)
-          SHA_LA=$(sha tk_linux_arm64.tar.gz)
-          SHA_LX=$(sha tk_linux_amd64.tar.gz)
-          export SHA_DA SHA_DX SHA_LA SHA_LX
-          python3 -c 'import os, sys; print(os.path.expandvars(sys.stdin.read()), end="")' < tools/tk.rb.in > dist/tk.rb
-          ruby -c dist/tk.rb
       - name: Check npm availability before creating a release
         if: ${{ !inputs.dry_run }}
         run: |
@@ -166,19 +156,6 @@ jobs:
         run: |
           gh release create "v$VERSION" dist/archives/* --target "$GITHUB_SHA" \
             --title "v$VERSION" --generate-notes
-      - name: Update Homebrew tap
-        if: ${{ !inputs.dry_run }}
-        env:
-          TAP_UPDATE_TOKEN: ${{ secrets.TAP_UPDATE_TOKEN }}
-        run: |
-          git clone "https://x-access-token:${TAP_UPDATE_TOKEN}@github.com/nijaru/homebrew-tap.git" dist/tap
-          cp dist/tk.rb dist/tap/Formula/tk.rb
-          git -C dist/tap add Formula/tk.rb
-          git -C dist/tap -c user.name="github-actions[bot]" \
-            -c user.email="github-actions[bot]@users.noreply.github.com" \
-            commit -m "tk v$VERSION"
-          git -C dist/tap push origin HEAD:main
-
       - name: Publish the tested npm bundle
         if: ${{ !inputs.dry_run }}
         run: npm publish "./dist/nijaru-tk-$VERSION.tgz" --provenance --access public
